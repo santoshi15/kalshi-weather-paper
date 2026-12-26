@@ -29,63 +29,63 @@ jobs:
           WAKE_URL: https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7
           STALE_MIN: "20"
         run: python3 - <<'PY'
-import json, os, sys, time, urllib.request
-from datetime import datetime, timezone
+          import json, os, sys, time, urllib.request
+          from datetime import datetime, timezone
 
-BASE = "https://santoshi15.github.io/kalshi-weather-paper/"
-TARGETS = [("v2", "snapshot_v2.json", "generated_at"), ("nw", "snapshot_nw.json", "generated_utc")]
-STALE = float(os.environ.get("STALE_MIN", "20"))
+          BASE = "https://santoshi15.github.io/kalshi-weather-paper/"
+          TARGETS = [("v2", "snapshot_v2.json", "generated_at"), ("nw", "snapshot_nw.json", "generated_utc")]
+          STALE = float(os.environ.get("STALE_MIN", "20"))
 
-def parse_ts(s):
-    s = str(s).strip()
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    d = datetime.fromisoformat(s)
-    if d.tzinfo is None:
-        d = d.replace(tzinfo=timezone.utc)
-    return d
+          def parse_ts(s):
+              s = str(s).strip()
+              if s.endswith("Z"):
+                  s = s[:-1] + "+00:00"
+              d = datetime.fromisoformat(s)
+              if d.tzinfo is None:
+                  d = d.replace(tzinfo=timezone.utc)
+              return d
 
-now = datetime.now(timezone.utc)
-ages, errors = {}, {}
-for key, fname, field in TARGETS:
-    url = f"{BASE}{fname}?cb={int(time.time()*1000)}"
-    try:
-        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "kalshi-paper-stale-watchdog"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        ages[key] = round((now - parse_ts(data[field])).total_seconds() / 60.0, 2)
-    except Exception as e:
-        ages[key] = None
-        errors[key] = f"{type(e).__name__}: {str(e)[:160]}"
+          now = datetime.now(timezone.utc)
+          ages, errors = {}, {}
+          for key, fname, field in TARGETS:
+              url = f"{BASE}{fname}?cb={int(time.time()*1000)}"
+              try:
+                  req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "kalshi-paper-stale-watchdog"})
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  ages[key] = round((now - parse_ts(data[field])).total_seconds() / 60.0, 2)
+              except Exception as e:
+                  ages[key] = None
+                  errors[key] = f"{type(e).__name__}: {str(e)[:160]}"
 
-print(f"checked_utc={now.isoformat()} v2_age_min={ages['v2']} nw_age_min={ages['nw']} errors={errors or 'none'}")
-stale = bool(errors) or any(a is None or a > STALE for a in ages.values())
-if not stale:
-    print("OK: snapshots fresh")
-    sys.exit(0)
+          print(f"checked_utc={now.isoformat()} v2_age_min={ages['v2']} nw_age_min={ages['nw']} errors={errors or 'none'}")
+          stale = bool(errors) or any(a is None or a > STALE for a in ages.values())
+          if not stale:
+              print("OK: snapshots fresh")
+              sys.exit(0)
 
-body = {
-    "event": "stale_snapshot",
-    "v2_age_min": ages["v2"],
-    "nw_age_min": ages["nw"],
-    "checked_utc": now.isoformat(),
-}
-if errors:
-    body["errors"] = errors
-secret = os.environ.get("KALSHI_WAKE_WEBHOOK_SECRET", "")
-if not secret:
-    print("ERROR: KALSHI_WAKE_WEBHOOK_SECRET not set; cannot wake")
-    sys.exit(1)
-req = urllib.request.Request(
-    os.environ["WAKE_URL"],
-    data=json.dumps(body).encode("utf-8"),
-    method="POST",
-    headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json", "User-Agent": "kalshi-paper-stale-watchdog"},
-)
-try:
-    with urllib.request.urlopen(req, timeout=30) as r:
-        print(f"STALE: webhook posted, http {r.status}")
-except Exception as e:
-    print(f"ERROR: webhook POST failed: {type(e).__name__}: {str(e)[:160]}")
-    sys.exit(1)
-PY
+          body = {
+              "event": "stale_snapshot",
+              "v2_age_min": ages["v2"],
+              "nw_age_min": ages["nw"],
+              "checked_utc": now.isoformat(),
+          }
+          if errors:
+              body["errors"] = errors
+          secret = os.environ.get("KALSHI_WAKE_WEBHOOK_SECRET", "")
+          if not secret:
+              print("ERROR: KALSHI_WAKE_WEBHOOK_SECRET not set; cannot wake")
+              sys.exit(1)
+          req = urllib.request.Request(
+              os.environ["WAKE_URL"],
+              data=json.dumps(body).encode("utf-8"),
+              method="POST",
+              headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json", "User-Agent": "kalshi-paper-stale-watchdog"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  print(f"STALE: webhook posted, http {r.status}")
+          except Exception as e:
+              print(f"ERROR: webhook POST failed: {type(e).__name__}: {str(e)[:160]}")
+              sys.exit(1)
+          PY
