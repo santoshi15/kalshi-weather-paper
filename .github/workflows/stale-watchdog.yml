@@ -28,7 +28,8 @@ jobs:
           KALSHI_WAKE_WEBHOOK_SECRET: ${{ secrets.KALSHI_WAKE_WEBHOOK_SECRET }}
           WAKE_URL: https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7
           STALE_MIN: "20"
-        run: python3 - <<'PY'
+        run: |
+          python3 - <<'PY'
           import json, os, sys, time, urllib.request
           from datetime import datetime, timezone
 
