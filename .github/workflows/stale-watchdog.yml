@@ -1,8 +1,8 @@
 name: stale-watchdog
 
 # KW-19: free, 0-AI-token external check. Every ~15 min (GitHub may delay scheduled runs),
-# fetch the two live Kalshi Paper snapshots from GitHub Pages. If both are <= 20 min old,
-# exit quietly. If either is stale or unreadable (e.g. the box rebooted and daemons died),
+# fetch the three live Kalshi Paper snapshots (v1, v2, RT/YouTube) from GitHub Pages. If all are <= 20 min old,
+# exit quietly. If any is stale or unreadable (e.g. the box rebooted and daemons died),
 # POST a stale_snapshot event to the "Kalshi Paper Event Wake" webhook.
 # Lives on the default branch (main). gh-pages is force-pushed by publish.py and must not hold this.
 
@@ -34,7 +34,10 @@ jobs:
           from datetime import datetime, timezone
 
           BASE = "https://santoshi15.github.io/kalshi-weather-paper/"
-          TARGETS = [("v2", "snapshot_v2.json", "generated_at"), ("nw", "snapshot_nw.json", "generated_utc")]
+          # KW-20: also check v1 snapshot.json. Use the engine/export heartbeat (generated_at /
+          # generated_utc), NOT synced_at: publish.py refreshes synced_at on every push even when
+          # the underlying engine snapshot is stale (this hid the 18:01-18:58 CT neon_sync hang).
+          TARGETS = [("v1", "snapshot.json", "generated_at"), ("v2", "snapshot_v2.json", "generated_at"), ("nw", "snapshot_nw.json", "generated_utc")]
           STALE = float(os.environ.get("STALE_MIN", "20"))
 
           def parse_ts(s):
@@ -59,7 +62,7 @@ jobs:
                   ages[key] = None
                   errors[key] = f"{type(e).__name__}: {str(e)[:160]}"
 
-          print(f"checked_utc={now.isoformat()} v2_age_min={ages['v2']} nw_age_min={ages['nw']} errors={errors or 'none'}")
+          print(f"checked_utc={now.isoformat()} v1_age_min={ages['v1']} v2_age_min={ages['v2']} nw_age_min={ages['nw']} errors={errors or 'none'}")
           stale = bool(errors) or any(a is None or a > STALE for a in ages.values())
           if not stale:
               print("OK: snapshots fresh")
@@ -67,8 +70,10 @@ jobs:
 
           body = {
               "event": "stale_snapshot",
+              "v1_age_min": ages["v1"],
               "v2_age_min": ages["v2"],
               "nw_age_min": ages["nw"],
+              "stale": [k for k, a in ages.items() if a is None or a > STALE],
               "checked_utc": now.isoformat(),
           }
           if errors:
