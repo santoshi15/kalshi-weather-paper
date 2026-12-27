@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""KW-19: local 0-token win/loss/drawdown event emitter for Kalshi Paper.
+
+Reads the Weather v2.0 and RT/YouTube paper DBs READ-ONLY and POSTs notable events to the
+"Kalshi Paper Event Wake" webhook. Runs from ops/watchdog.sh every ~60s. Paper only.
+
+Events (accounts acct_v2_2500 + acct_nw_2500 only):
+  notable_loss    any newly settled position with realized PnL <= -15.00
+  notable_win     any newly settled position with realized PnL >= +25.00
+  drawdown_alert  today's (America/Chicago) combined realized PnL <= -40.00, once per CT day
+  trade_settled   first-ever RT/YouTube settlement, or every 10 newly settled positions combined
+
+First run (no ops/event_state.json) records every already-settled position as baseline and
+sends nothing. --dry-run never POSTs and never writes state.
+The webhook secret is read only from env ROUTINE_WEBHOOK_SECRET_D32F631CFC18 and never printed.
+"""
+import argparse, fcntl, json, os, sqlite3, sys, urllib.request
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+ROOT = "/workspace/kalshi-weather"
+DB_V2 = os.environ.get("EVENT_EMITTER_DB_V2", f"{ROOT}/paper_trader_v2/paper_trading_v2.sqlite")
+DB_NW = os.environ.get("EVENT_EMITTER_DB_NW", f"{ROOT}/paper_trader_non_weather/paper_trading_nw.sqlite")
+STATE = os.environ.get("EVENT_EMITTER_STATE", f"{ROOT}/ops/event_state.json")  # overrides exist only for offline tests
+LOCK = os.environ.get("EVENT_EMITTER_LOCK", "/tmp/kalshi_event_emitter.lock")
+WAKE_URL = "https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7"
+SECRET_ENV = "ROUTINE_WEBHOOK_SECRET_D32F631CFC18"
+CT = ZoneInfo("America/Chicago")
+
+LOSS_TH = -15.0
+WIN_TH = 25.0
+DD_TH = -40.0
+MILESTONE = 10
+
+
+def log(msg):
+    print(f"{datetime.now().strftime('%F %T %Z')} {msg}", flush=True)
+
+
+def ro(path):
+    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def load_settled():
+    out = []
+    c = ro(DB_V2)
+    for r in c.execute(
+        "SELECT position_id, strategy_id, ticker, family, side, qty, realized_pnl, settled_utc "
+        "FROM positions WHERE account_id='acct_v2_2500' AND status='settled'"
+    ):
+        out.append({"key": "v2:" + r["position_id"], "sleeve": "weather_v2", "account": "acct_v2_2500",
+                    "strategy_id": r["strategy_id"], "ticker": r["ticker"], "series": r["family"],
+                    "side": r["side"], "qty": r["qty"], "pnl": float(r["realized_pnl"] or 0.0),
+                    "settled_utc": r["settled_utc"]})
+    c.close()
+    c = ro(DB_NW)
+    for r in c.execute(
+        "SELECT position_id, strategy_id, ticker, series, side, qty, pnl, settled_utc "
+        "FROM positions WHERE account_id='acct_nw_2500' AND status='settled'"
+    ):
+        s = r["series"] or ""
+        sleeve = "rotten_tomatoes" if s == "KXRT" else ("youtube" if s.startswith("KXYT") else "non_weather")
+        out.append({"key": "nw:" + r["position_id"], "sleeve": sleeve, "account": "acct_nw_2500",
+                    "strategy_id": r["strategy_id"], "ticker": r["ticker"], "series": s,
+                    "side": r["side"], "qty": r["qty"], "pnl": float(r["pnl"] or 0.0),
+                    "settled_utc": r["settled_utc"]})
+    c.close()
+    return out
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
+
+
+def ct_date(s):
+    d = parse_ts(s)
+    return d.astimezone(CT).date().isoformat() if d else None
+
+
+def brief(t):
+    return {k: t[k] for k in ("sleeve", "account", "strategy_id", "ticker", "side", "qty", "pnl", "settled_utc")}
+
+
+def save_state(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=2, sort_keys=True)
+    os.replace(tmp, STATE)
+
+
+def post(body, dry):
+    if dry:
+        log("DRY-RUN would POST: " + json.dumps(body, sort_keys=True))
+        return True
+    secret = os.environ.get(SECRET_ENV, "")
+    if not secret:
+        log(f"WARN: {SECRET_ENV} not set; event not sent: {body.get('event')}")
+        return False
+    req = urllib.request.Request(
+        WAKE_URL, data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json",
+                 "User-Agent": "kalshi-paper-event-emitter"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            log(f"POST {body.get('event')} -> http {r.status}")
+            return 200 <= r.status < 300
+    except Exception as e:
+        log(f"WARN: POST {body.get('event')} failed: {type(e).__name__}: {str(e)[:160]}")
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    dry = a.dry_run
+
+    lf = open(LOCK, "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another event_emitter run holds the lock; skipping")
+        return 0
+
+    now = datetime.now(timezone.utc)
+    settled = load_settled()
+    by_key = {t["key"]: t for t in settled}
+
+    if not os.path.exists(STATE):
+        st = {
+            "initialized_utc": now.isoformat(),
+            "seen": sorted(by_key),
+            "pending": [],
+            "new_settled_total": 0,
+            "milestone_sent": 0,
+            "nw_first_settled_sent": any(k.startswith("nw:") for k in by_key),
+            "drawdown_alert_days": [],
+        }
+        if dry:
+            log(f"DRY-RUN: no state file; would initialize baseline with {len(by_key)} settled positions, send nothing")
+        else:
+            save_state(st)
+            log(f"INITIALIZED baseline with {len(by_key)} already-settled positions; no events sent")
+        return 0
+
+    with open(STATE) as f:
+        st = json.load(f)
+    seen = set(st.get("seen", []))
+    pending = set(st.get("pending", []))  # events computed earlier whose POST failed; retried
+    new = [t for t in settled if t["key"] not in seen]
+    new.sort(key=lambda t: t["settled_utc"] or "")
+
+    events = []  # (event_id, body)
+    base = {"checked_utc": now.isoformat(), "paper_only": True}
+
+    for t in new:
+        if t["pnl"] <= LOSS_TH:
+            events.append(("loss:" + t["key"], {"event": "notable_loss", "trade": brief(t), **base}))
+        elif t["pnl"] >= WIN_TH:
+            events.append(("win:" + t["key"], {"event": "notable_win", "trade": brief(t), **base}))
+
+    total_after = int(st.get("new_settled_total", 0)) + len(new)
+    nw_new = [t for t in new if t["key"].startswith("nw:")]
+    if nw_new and not st.get("nw_first_settled_sent", False):
+        events.append(("nw_first", {"event": "trade_settled", "reason": "first_rt_youtube_settlement",
+                                    "trades": [brief(t) for t in nw_new], **base}))
+    ms_after = total_after // MILESTONE
+    if ms_after > int(st.get("milestone_sent", 0)):
+        events.append((f"milestone:{ms_after}", {"event": "trade_settled", "reason": f"every_{MILESTONE}_settled",
+                                                 "new_settled_total": total_after,
+                                                 "trades": [brief(t) for t in new], **base}))
+
+    today = now.astimezone(CT).date().isoformat()
+    today_pnl = round(sum(t["pnl"] for t in settled if ct_date(t["settled_utc"]) == today), 4)
+    if today_pnl <= DD_TH and today not in st.get("drawdown_alert_days", []):
+        by_acct = {}
+        for t in settled:
+            if ct_date(t["settled_utc"]) == today:
+                by_acct[t["account"]] = round(by_acct.get(t["account"], 0.0) + t["pnl"], 4)
+        events.append((f"dd:{today}", {"event": "drawdown_alert", "ct_date": today,
+                                       "today_combined_realized_pnl": today_pnl, "by_account": by_acct,
+                                       "threshold": DD_TH, **base}))
+
+    # KW-20: daemon_stalled -- only when the local watchdog had to kill/restart the SAME hung daemon
+    # more than once within an hour (single self-healed hiccups stay quiet). At most one alert per
+    # daemon per hour. Source: ops/stall_restarts.log lines "<epoch> <name> pid=<pid> age=<s>s".
+    stall_sent = st.setdefault("stall_alert_sent", {})
+    try:
+        counts = {}
+        with open(os.environ.get("EVENT_EMITTER_STALL_LOG", f"{ROOT}/ops/stall_restarts.log")) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        ts = float(parts[0])
+                    except ValueError:
+                        continue
+                    if now.timestamp() - ts <= 3600:
+                        counts[parts[1]] = counts.get(parts[1], 0) + 1
+        for name, n in sorted(counts.items()):
+            if n > 1 and now.timestamp() - float(stall_sent.get(name, 0)) > 3600:
+                hour_key = now.strftime("%Y%m%d%H")
+                events.append((f"stall:{name}:{hour_key}", {"event": "daemon_stalled", "daemon": name,
+                                                           "stall_restarts_last_hour": n, **base}))
+                stall_sent[name] = now.timestamp()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"WARN: stall log check failed: {type(e).__name__}")
+
+    # retry previously failed posts
+    retry_ids = sorted(pending)
+    stored = st.get("pending_bodies", {})
+    todo = [(eid, stored[eid]) for eid in retry_ids if eid in stored] + events
+
+    sent, failed = [], {}
+    for eid, body in todo:
+        if post(body, dry):
+            sent.append(eid)
+        else:
+            failed[eid] = body
+
+    if dry:
+        log(f"DRY-RUN: settled_total={len(settled)} new={len(new)} events={len(todo)} today_ct={today} today_pnl={today_pnl}; state unchanged")
+        return 0
+
+    # advance bookkeeping for newly observed settlements regardless of POST result;
+    # failed POSTs are kept in pending and retried next run.
+    seen.update(t["key"] for t in new)
+    st["seen"] = sorted(seen)
+    st["new_settled_total"] = total_after
+    if nw_new:
+        st["nw_first_settled_sent"] = True
+    st["milestone_sent"] = max(int(st.get("milestone_sent", 0)), ms_after)
+    if any(eid == f"dd:{today}" for eid, _ in events):
+        st.setdefault("drawdown_alert_days", []).append(today)
+        st["drawdown_alert_days"] = st["drawdown_alert_days"][-60:]
+    st["pending"] = sorted(failed)
+    st["pending_bodies"] = failed
+    st["last_run_utc"] = now.isoformat()
+    st["last_today_pnl"] = today_pnl
+    save_state(st)
+    if new or todo:
+        log(f"run: new_settled={len(new)} events={len(todo)} sent={len(sent)} pending={len(failed)} today_pnl={today_pnl}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        log(f"ERROR: {type(e).__name__}: {str(e)[:200]}")
+        sys.exit(1)

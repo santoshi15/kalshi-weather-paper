@@ -1,10 +1,10 @@
 name: stale-watchdog
 
-# KW-19: free, 0-AI-token external check. Every ~15 min (GitHub may delay scheduled runs),
-# fetch the three live Kalshi Paper snapshots (v1, v2, RT/YouTube) from GitHub Pages. If all are <= 20 min old,
-# exit quietly. If any is stale or unreadable (e.g. the box rebooted and daemons died),
-# POST a stale_snapshot event to the "Kalshi Paper Event Wake" webhook.
-# Lives on the default branch (main). gh-pages is force-pushed by publish.py and must not hold this.
+# Free, 0-AI-token external health check + self-healer every ~15 min.
+# 1. Checks if paper-runner.yml has an in_progress or queued run; if not, dispatches it automatically.
+# 2. Fetches v1, v2, and RT/YouTube live snapshots from GitHub Pages.
+# 3. Fires the "Kalshi Paper Event Wake" webhook ONLY if any snapshot is stale > 25 min
+#    (meaning GitHub Actions itself failed to self-heal).
 
 on:
   schedule:
@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: stale-watchdog
@@ -23,22 +24,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Ensure paper-runner has an active or queued run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ACTIVE=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/paper-runner.yml/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting")] | length')
+          echo "paper-runner active/queued runs: $ACTIVE"
+          if [ "${ACTIVE:-0}" -eq 0 ]; then
+            echo "No active/queued paper-runner found; dispatching paper-runner.yml..."
+            gh workflow run paper-runner.yml --ref main
+          fi
+
       - name: Check snapshot freshness
         env:
           KALSHI_WAKE_WEBHOOK_SECRET: ${{ secrets.KALSHI_WAKE_WEBHOOK_SECRET }}
           WAKE_URL: https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7
-          STALE_MIN: "20"
+          STALE_MIN: "25"
         run: |
           python3 - <<'PY'
           import json, os, sys, time, urllib.request
           from datetime import datetime, timezone
 
           BASE = "https://santoshi15.github.io/kalshi-weather-paper/"
-          # KW-20: also check v1 snapshot.json. Use the engine/export heartbeat (generated_at /
-          # generated_utc), NOT synced_at: publish.py refreshes synced_at on every push even when
-          # the underlying engine snapshot is stale (this hid the 18:01-18:58 CT neon_sync hang).
-          TARGETS = [("v1", "snapshot.json", "generated_at"), ("v2", "snapshot_v2.json", "generated_at"), ("nw", "snapshot_nw.json", "generated_utc")]
-          STALE = float(os.environ.get("STALE_MIN", "20"))
+          TARGETS = [
+              ("v1", "snapshot.json", "generated_at"),
+              ("v2", "snapshot_v2.json", "generated_at"),
+              ("nw", "snapshot_nw.json", "generated_utc"),
+          ]
+          STALE = float(os.environ.get("STALE_MIN", "25"))
 
           def parse_ts(s):
               s = str(s).strip()

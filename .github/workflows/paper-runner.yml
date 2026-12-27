@@ -1,0 +1,70 @@
+name: paper-runner
+
+# 24/7 rolling paper-trading session on GitHub Actions + Neon Postgres ($0/mo).
+# Strictly paper-trading only. Zero secrets in repo; all credentials via GitHub Secrets.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Fires every 5h (00:00, 05:00, 10:00, 15:00, 20:00 UTC).
+    # Each session runs 320m (5h20m) under concurrency cancel-in-progress: false,
+    # so the next scheduled run queues before the active run exits and starts seconds after handoff.
+    - cron: '0 */5 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: kalshi-paper-runner
+  cancel-in-progress: false
+
+jobs:
+  run-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Symlink /workspace/kalshi-weather
+        run: |
+          sudo mkdir -p /workspace
+          sudo ln -sfn "$GITHUB_WORKSPACE" /workspace/kalshi-weather
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check system Chrome (fallback to Playwright Chromium only if missing)
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "Using preinstalled /usr/bin/google-chrome: $(/usr/bin/google-chrome --version)"
+          else
+            python3 -m playwright install chromium
+          fi
+
+      - name: Run 5h20m Kalshi Paper session
+        env:
+          NEON_WRITE_URL: ${{ secrets.NEON_WRITE_URL }}
+          ROUTINE_WEBHOOK_SECRET_D32F631CFC18: ${{ secrets.KALSHI_WAKE_WEBHOOK_SECRET }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KALSHI_ROOT: /workspace/kalshi-weather
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 runner/run_session.py --duration-minutes 320
+
+      - name: Trigger next rolling session (best-effort; 5h cron + 15m watchdog also cover handoff)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run paper-runner.yml --ref main || echo "Self-dispatch skipped; 5h cron + 15m watchdog will queue next run."

@@ -1,0 +1,291 @@
+{
+  "schema_version": "1.0",
+  "created_at": "2026-12-26",
+  "status": "FROZEN_FOR_PAPER_TRADING",
+  "fee_schedule": {
+    "series": [
+      "KXRT",
+      "KXYTVIEWSW",
+      "KXYTVIEWSHIGH"
+    ],
+    "fee_type": "quadratic",
+    "fee_multiplier": 1,
+    "maker_fee_formula": "0.0",
+    "taker_fee_formula": "0.07 * P * (1 - P)"
+  },
+  "account_reference_usd": 2500,
+  "strategies": [
+    {
+      "id": "RT_LOCK_90_98_v1",
+      "name": "Rotten Tomatoes Weekend Convergence Lock (Maker + Selective Taker)",
+      "series": [
+        "KXRT"
+      ],
+      "verdict": "GO",
+      "conviction": "HIGH",
+      "settlement_rule": "Strict inequality: Tomatometer > floor_strike on Monday 10:00 AM ET",
+      "oracle_module": "/workspace/kalshi-weather/research/non_weather/oracle_rt.py",
+      "entry_window": {
+        "hours_before_close_min": 2,
+        "hours_before_close_max": 38,
+        "schedule_et": "Saturday 8:00 PM ET through Monday 8:00 AM ET"
+      },
+      "execution": {
+        "primary_mode": "MAKER_JOIN_BID",
+        "allow_penny_improve_if_spread_ge_2c": true,
+        "allow_taker_if_hours_le_12_and_net_ev_ge_0_025": true,
+        "price_min": 0.9,
+        "price_max": 0.98,
+        "max_spread": 0.06,
+        "min_market_volume_contracts": 500,
+        "cancel_unfilled_before_close_minutes": 60
+      },
+      "oracle_filters": {
+        "min_critic_reviews": 60,
+        "min_score_distance_from_strike_pp": 3,
+        "min_beta_binomial_fair_prob": 0.97,
+        "min_conservative_drift_fair_prob": 0.96,
+        "conservative_drift_pp": -1.5,
+        "require_exact_year_match_for_remakes": true
+      },
+      "sizing_at_2500": {
+        "max_risk_per_market_usd": 75,
+        "max_risk_per_movie_event_usd": 200,
+        "max_positions_per_ticker": 1,
+        "max_concurrent_portfolio_risk_usd": 600
+      },
+      "validated_metrics": {
+        "sample_movies": 102,
+        "t36h_mkr_join_all": {
+          "n": 178,
+          "ev": 88,
+          "win_pct": 100,
+          "fill_pct": 78.8,
+          "ev_roi_pct": 4.3,
+          "ev_t": 18.64
+        },
+        "t36h_mkr_join_oos": {
+          "n": 69,
+          "ev_roi_pct": 3.96,
+          "ev_t": 12.06
+        },
+        "t12h_exact_tkr_all": {
+          "n": 71,
+          "ev": 54,
+          "win_pct": 100,
+          "ev_roi_pct": 4.33,
+          "ev_t": 15.22
+        },
+        "t12h_exact_tkr_oos": {
+          "n": 22,
+          "ev_roi_pct": 4.16,
+          "ev_t": 7.64
+        }
+      }
+    },
+    {
+      "id": "RT_FAV_70_95_v1",
+      "name": "Rotten Tomatoes Beta-Binomial Favorite Maker (Sat Night / Sun Morning)",
+      "series": [
+        "KXRT"
+      ],
+      "verdict": "GO",
+      "conviction": "HIGH",
+      "settlement_rule": "Strict inequality: Tomatometer > floor_strike on Monday 10:00 AM ET",
+      "oracle_module": "/workspace/kalshi-weather/research/non_weather/oracle_rt.py",
+      "entry_window": {
+        "hours_before_close_min": 18,
+        "hours_before_close_max": 38,
+        "schedule_et": "Saturday 8:00 PM ET through Sunday 4:00 PM ET (avoid late-Sun YES drift)"
+      },
+      "execution": {
+        "primary_mode": "MAKER_JOIN_BID",
+        "allow_penny_improve_if_spread_ge_2c": true,
+        "price_min": 0.72,
+        "price_max": 0.94,
+        "max_spread": 0.08,
+        "min_market_volume_contracts": 500,
+        "cancel_if_oracle_edge_drops_below": 0.02
+      },
+      "oracle_filters": {
+        "min_critic_reviews": 70,
+        "min_score_distance_from_strike_pp": 3,
+        "min_edge_over_bid_pp": 4,
+        "min_conservative_edge_over_bid_pp": 2.5,
+        "conservative_drift_pp": -1.5,
+        "ban_yes_side_after_t16h": true
+      },
+      "sizing_at_2500": {
+        "max_risk_per_market_usd": 40,
+        "max_risk_per_movie_event_usd": 100,
+        "max_positions_per_ticker": 1,
+        "max_concurrent_portfolio_risk_usd": 300
+      },
+      "validated_metrics": {
+        "sample_movies": 102,
+        "t36h_mkr_join_all": {
+          "n": 130,
+          "ev": 77,
+          "win_pct": 95.38,
+          "fill_pct": 81.2,
+          "ev_roi_pct": 11.09,
+          "ev_t": 4.81
+        },
+        "t36h_mkr_join_oos": {
+          "n": 40,
+          "ev_roi_pct": 12.57,
+          "ev_t": 2.92
+        }
+      }
+    },
+    {
+      "id": "YT_POSTWIN_LOCK_v1",
+      "name": "YouTube Views Post-Window Publication-Lag Lock-In (Tight-Spread Taker + Maker)",
+      "series": [
+        "KXYTVIEWSW",
+        "KXYTVIEWSHIGH"
+      ],
+      "verdict": "GO",
+      "conviction": "MEDIUM_HIGH",
+      "settlement_rule": "Global daily views on YouTube Charts (NY IP) > floor_strike at any point in window; close is ~38h after window_end",
+      "oracle_module": "/workspace/kalshi-weather/research/non_weather/oracle_yt_views.py",
+      "entry_window": {
+        "hours_after_window_end_min": 10,
+        "hours_before_close_min": 2,
+        "hours_before_close_max": 26
+      },
+      "execution": {
+        "primary_mode": "MAKER_JOIN_BID_OR_TAKER_IF_LOCKED",
+        "price_min": 0.85,
+        "price_max": 0.97,
+        "max_spread": 0.12,
+        "min_market_volume_contracts": 150,
+        "require_non_stub_two_sided_book": true
+      },
+      "oracle_filters": {
+        "yes_side_requires_oracle_max_gt_strike": true,
+        "no_side_requires_window_ended_and_oracle_max_le_strike_minus_buffer_pct": 3,
+        "min_in_window_days_published_for_no": 6
+      },
+      "sizing_at_2500": {
+        "max_risk_per_market_usd": 35,
+        "max_risk_per_artist_event_usd": 90,
+        "max_positions_per_ticker": 1,
+        "max_concurrent_portfolio_risk_usd": 350
+      },
+      "validated_metrics": {
+        "sample_events": 374,
+        "t24h_exact_tkr_spr15_all": {
+          "n": 150,
+          "ev": 82,
+          "win_pct": 100,
+          "ev_roi_pct": 4.6,
+          "ev_t": 17.05
+        },
+        "t24h_exact_tkr_spr15_oos": {
+          "n": 46,
+          "ev": 18,
+          "win_pct": 100,
+          "ev_roi_pct": 4.35,
+          "ev_t": 6.7
+        },
+        "t24h_mkr_join_all": {
+          "n": 173,
+          "ev": 113,
+          "win_pct": 99.42,
+          "fill_pct": 11.3,
+          "ev_roi_pct": 6.95,
+          "ev_t": 11.22
+        },
+        "t24h_mkr_join_oos": {
+          "n": 35,
+          "ev": 29,
+          "win_pct": 100,
+          "ev_roi_pct": 7.04,
+          "ev_t": 9.23
+        }
+      }
+    },
+    {
+      "id": "YT_ENDWIN_NO_MKR_v1",
+      "name": "YouTube Views Window-End OTM NO Maker (Retail Viral-Spike Overpricing)",
+      "series": [
+        "KXYTVIEWSW",
+        "KXYTVIEWSHIGH"
+      ],
+      "verdict": "GO",
+      "conviction": "MEDIUM_HIGH",
+      "settlement_rule": "Sell overpriced YES lottery tickets via 0%-fee NO maker bids once window is <= 24h from end and running max is well below strike",
+      "oracle_module": "/workspace/kalshi-weather/research/non_weather/oracle_yt_views.py",
+      "entry_window": {
+        "hours_relative_to_window_end_min": -24,
+        "hours_relative_to_window_end_max": 12
+      },
+      "execution": {
+        "primary_mode": "MAKER_JOIN_BID",
+        "side": "no",
+        "price_min": 0.7,
+        "price_max": 0.96,
+        "max_spread": 0.15,
+        "min_market_volume_contracts": 150,
+        "ban_mid_window_yes_bids": true
+      },
+      "oracle_filters": {
+        "require_oracle_max_below_strike_by_pct": 5,
+        "cancel_immediately_if_oracle_daily_views_jump_within_3pct_of_strike": true
+      },
+      "sizing_at_2500": {
+        "max_risk_per_market_usd": 25,
+        "max_risk_per_artist_event_usd": 75,
+        "max_positions_per_ticker": 1,
+        "max_concurrent_portfolio_risk_usd": 300
+      },
+      "validated_metrics": {
+        "sample_events": 374,
+        "w0h_no_85_97_mkr_all": {
+          "n": 158,
+          "ev": 96,
+          "win_pct": 100,
+          "fill_pct": 21,
+          "ev_roi_pct": 8.27,
+          "ev_t": 19.6
+        },
+        "w0h_no_85_97_mkr_oos": {
+          "n": 47,
+          "ev_roi_pct": 9.66,
+          "ev_t": 12.72
+        },
+        "w0h_no_50_95_mkr_all": {
+          "n": 203,
+          "ev": 118,
+          "win_pct": 98.03,
+          "fill_pct": 19.3,
+          "ev_roi_pct": 24.88,
+          "ev_t": 10.43
+        },
+        "w0h_no_50_95_mkr_oos": {
+          "n": 62,
+          "ev_roi_pct": 20.17,
+          "ev_t": 6.69
+        }
+      }
+    }
+  ],
+  "rejected_legs": [
+    {
+      "id": "YT_MIDWIN_YES_MKR",
+      "verdict": "NO_GO",
+      "reason": "Severe adverse selection on passive YES bids mid-window (W-48h YES_70_95 MkrJoin = -11.99%, W-24h = -3.05%; unfilled win rate = 100%). Informed sellers only hit passive YES bids when the artist is going to miss."
+    },
+    {
+      "id": "YT_WIDE_SPREAD_TAKER",
+      "verdict": "NO_GO",
+      "reason": "Unfiltered ask-price taker buys stub 95c asks on 2c-bid dead markets (-39% to -93% ROI). Hard spread <= 12-15c guard is mandatory."
+    },
+    {
+      "id": "RT_LOW_REVIEW_MOVIES",
+      "verdict": "NO_GO",
+      "reason": "Movies with <60 critic reviews (e.g. The Mongoose 34 reviews, Super Troopers 3 49 reviews, The Brink of War 50 reviews) drive the majority of 85-97c lock losses."
+    }
+  ]
+}
