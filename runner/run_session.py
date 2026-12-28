@@ -281,7 +281,7 @@ def main() -> int:
     ap.add_argument("--duration-minutes", type=float, default=320.0)
     ap.add_argument("--sync-interval-sec", type=float, default=180.0)
     ap.add_argument("--first-sync-delay-sec", type=float, default=90.0)
-    ap.add_argument("--stall-sec", type=float, default=720.0)
+    ap.add_argument("--stall-sec", type=float, default=900.0)
     args = ap.parse_args()
 
     signal.signal(signal.SIGTERM, _on_signal)
@@ -341,7 +341,8 @@ def main() -> int:
                     else:
                         age = uptime
                     if age > args.stall_sec:
-                        log(f"STALL: {name} pid={proc.pid} heartbeat age={int(age)}s > {int(args.stall_sec)}s; restarting")
+                        tail = tail_log(os.path.join(ROOT, spec["log"]), n=5)
+                        log(f"STALL: {name} pid={proc.pid} heartbeat age={int(age)}s > {int(args.stall_sec)}s; restarting | tail: {tail}")
                         with contextlib.suppress(Exception):
                             with open(stall_log_path, "a") as sf:
                                 sf.write(f"{int(now_wall)} {name} pid={proc.pid} age={int(age)}s\n")

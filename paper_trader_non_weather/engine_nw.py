@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import random
 import re
 import signal
 import sys
@@ -50,6 +51,10 @@ PID_PATH = os.path.join(HERE, "engine_nw.pid")
 CYCLE_SECONDS = int(os.environ.get("NW_CYCLE_SECONDS", "120"))
 RT_REFRESH_S = 20 * 60
 YT_REFRESH_S = 45 * 60
+YT_BATCH_SIZE = int(os.environ.get("NW_YT_BATCH_SIZE", "3"))
+YT_RETRY_COOLDOWN_S = 4 * 60
+YT_MIDS_REFRESH_S = 12 * 3600
+YT_MIDS_RETRY_S = 15 * 60
 RT_STALE_S = 3 * 3600
 YT_STALE_S = 4 * 3600
 ET = ZoneInfo("America/New_York")
@@ -70,14 +75,15 @@ def log(msg: str) -> None:
 
 
 class Http:
-    """Polite GET client with backoff. Counts 429s and errors; never raises to caller."""
+    """Polite GET client with adaptive pacing and jittered 429 backoff. Never raises to caller."""
 
     def __init__(self):
         self.n_req = 0
         self.n_429 = 0
         self.n_err = 0
         self.last_ts = 0.0
-        self.min_gap = 0.12
+        self.base_min_gap = float(os.environ.get("NW_KALSHI_MIN_GAP_S", "0.30"))
+        self.min_gap = self.base_min_gap
 
     def get_json(self, url: str, tries: int = 5) -> Optional[Any]:
         for i in range(tries):
@@ -89,21 +95,33 @@ class Http:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "kalshi-nw-paper/1.0 (read-only)"})
                 with urllib.request.urlopen(req, timeout=25) as r:
-                    return json.loads(r.read())
+                    data = json.loads(r.read())
+                    self.min_gap = max(self.base_min_gap, self.min_gap - 0.02)
+                    return data
             except urllib.error.HTTPError as e:
                 if e.code == 429:
                     self.n_429 += 1
-                    time.sleep(min(30, 2.0 * (2 ** i)))
+                    self.min_gap = min(0.75, self.min_gap + 0.08)
+                    ra = e.headers.get("Retry-After") if getattr(e, "headers", None) else None
+                    wait_s = None
+                    if ra:
+                        try:
+                            wait_s = max(1.0, min(30.0, float(ra)))
+                        except Exception:
+                            wait_s = None
+                    if wait_s is None:
+                        wait_s = min(30.0, (2.0 * (2 ** i)) + random.uniform(0.25, 1.25))
+                    time.sleep(wait_s)
                     continue
                 if e.code in (400, 404):
                     return None
                 if e.code >= 500:
-                    time.sleep(1.5 * (i + 1))
+                    time.sleep(1.5 * (i + 1) + random.uniform(0.1, 0.5))
                     continue
                 self.n_err += 1
                 return None
             except Exception:
-                time.sleep(1.5 * (i + 1))
+                time.sleep(1.5 * (i + 1) + random.uniform(0.1, 0.5))
         self.n_err += 1
         return None
 
@@ -112,7 +130,6 @@ class Http:
         if params:
             url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
         return self.get_json(url)
-
 
 HTTP = Http()
 
@@ -269,22 +286,48 @@ YT_ALIASES = {
 }
 
 
-def discover_yt_mids(cache: Dict[str, Any]) -> Dict[str, str]:
+def _launch_yt_browser(p):
+    exe = oracle_yt_views.CHROME_PATH if os.path.exists(oracle_yt_views.CHROME_PATH) else None
+    b = p.chromium.launch(
+        headless=True,
+        executable_path=exe,
+        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+    )
+    ctx = b.new_context(
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        locale="en-US",
+        viewport={"width": 1280, "height": 800},
+    )
+    # Pre-seed YouTube consent cookie so datacenter IPs do not stall on consent.youtube.com
+    try:
+        ctx.add_cookies([
+            {
+                "name": "SOCS",
+                "value": "CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg",
+                "domain": ".youtube.com",
+                "path": "/",
+            }
+        ])
+    except Exception:
+        pass
+    pg = ctx.new_page()
+    return b, ctx, pg
+
+
+def discover_yt_mids(cache: Dict[str, Any], pg: Any = None) -> Dict[str, str]:
     """Weekly Top Artists charts (Global + US) map artist name -> id (MID). Cached 12h.
     Chart-discovered MIDs override oracle_yt_views.KNOWN_MIDS, several of which are stale
     (e.g. Bad Bunny, Ariana Grande, Fuerza Regida) and return HTTP 404 on the artist page."""
     discovered = dict(cache.get("yt_mids", {}))
-    fresh = time.time() - cache.get("yt_mids_ts", 0) < 12 * 3600 and discovered
-    if not fresh:
+    now = time.time()
+    fresh = now - cache.get("yt_mids_ts", 0) < YT_MIDS_REFRESH_S and discovered
+    recently_tried = now - cache.get("yt_mids_attempt_ts", 0) < YT_MIDS_RETRY_S
+    if not fresh and not recently_tried:
+        cache["yt_mids_attempt_ts"] = now
         found: Dict[str, str] = {}
+        own_browser = pg is None
         try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                b = p.chromium.launch(headless=True, executable_path=oracle_yt_views.CHROME_PATH,
-                                      args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
-                ctx = b.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                    locale="en-US", viewport={"width": 1280, "height": 800})
-                pg = ctx.new_page()
+            def _run(page):
                 caps: List[Any] = []
 
                 def onr(resp):
@@ -293,30 +336,45 @@ def discover_yt_mids(cache: Dict[str, Any]) -> Dict[str, str]:
                             caps.append(resp.json())
                         except Exception:
                             pass
-                pg.on("response", onr)
-                for url in ("https://charts.youtube.com/charts/TopArtists/global/weekly",
-                            "https://charts.youtube.com/charts/TopArtists/us/weekly"):
-                    for attempt in range(2):
+
+                page.on("response", onr)
+                try:
+                    for url in ("https://charts.youtube.com/charts/TopArtists/global/weekly",
+                                "https://charts.youtube.com/charts/TopArtists/us/weekly"):
                         caps.clear()
                         try:
-                            pg.goto(url, wait_until="domcontentloaded", timeout=30000)
+                            page.goto(url, wait_until="domcontentloaded", timeout=18000)
                         except Exception:
                             continue
-                        for _ in range(20):
-                            pg.wait_for_timeout(1000)
+                        for _ in range(12):
+                            page.wait_for_timeout(1000)
                             if caps:
                                 break
-                        if caps:
-                            break
-                    for c in caps:
-                        _walk_mids(c, found)
-                b.close()
+                        for c in caps:
+                            _walk_mids(c, found)
+                finally:
+                    try:
+                        page.remove_listener("response", onr)
+                    except Exception:
+                        pass
+
+            if own_browser:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as p:
+                    b, _ctx, page = _launch_yt_browser(p)
+                    try:
+                        _run(page)
+                    finally:
+                        b.close()
+            else:
+                _run(pg)
         except Exception:
             pass
         if found:
             discovered.update(found)
             cache["yt_mids"] = discovered
             cache["yt_mids_ts"] = time.time()
+            save_cache(cache)
     mids = dict((k.lower(), v) for k, v in oracle_yt_views.KNOWN_MIDS.items())
     mids.update(discovered)
     for alias, alts in YT_ALIASES.items():
@@ -339,96 +397,106 @@ def _walk_mids(o: Any, found: Dict[str, str]) -> None:
             _walk_mids(x, found)
 
 
-def fetch_yt_daily(names: List[str], mids: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
+def fetch_yt_daily(names: List[str], mids: Dict[str, str], pg: Any = None) -> Dict[str, Dict[str, Any]]:
     results: Dict[str, Dict[str, Any]] = {}
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, executable_path=oracle_yt_views.CHROME_PATH,
-                              args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
-        ctx = b.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                locale="en-US", viewport={"width": 1280, "height": 800})
-        pg = ctx.new_page()
-        pending = list(names)
-        for attempt in range(2):
-          if not pending:
-            break
-          retry = []
-          for name in pending:
-            mid = mids.get(name.lower().strip())
-            if not mid:
-                results[name] = {"error": "mid_not_found"}
-                continue
-            captured = []
 
-            def on_art(resp):
-                if "youtubei/v1/browse" in resp.url and resp.status == 200:
+    def _fetch_one(page, name: str) -> Dict[str, Any]:
+        mid = mids.get(name.lower().strip())
+        if not mid:
+            return {"error": "mid_not_found"}
+        daily: Dict[str, int] = {}
+        statuses: List[int] = []
+
+        def scan(o):
+            if isinstance(o, dict):
+                for dk in ("date", "day", "startDate", "timePeriod"):
+                    if dk in o and isinstance(o[dk], str) and re.match(r"^\d{4}-?\d{2}-?\d{2}", o[dk]):
+                        for vk in ("views", "viewCount", "count", "value"):
+                            if vk in o:
+                                try:
+                                    v = int(str(o[vk]).replace(",", ""))
+                                    d = o[dk][:10]
+                                    if len(d) == 8 and "-" not in d:
+                                        d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+                                    if v > 10000:
+                                        daily[d] = max(daily.get(d, 0), v)
+                                except Exception:
+                                    pass
+                for v in o.values():
+                    scan(v)
+            elif isinstance(o, list):
+                for x in o:
+                    scan(x)
+
+        def on_art(resp):
+            if "youtubei/v1/browse" in resp.url:
+                statuses.append(resp.status)
+                if resp.status == 200:
                     try:
-                        captured.append(resp.json())
+                        scan(resp.json())
                     except Exception:
                         pass
-            pg.on("response", on_art)
-            statuses: List[int] = []
-            def on_status(resp, _st=statuses):
-                if "youtubei/v1/browse" in resp.url:
-                    _st.append(resp.status)
-            pg.on("response", on_status)
+
+        page.on("response", on_art)
+        try:
+            page.goto(
+                f"https://charts.youtube.com/artist/{urllib.parse.quote(mid, safe='')}",
+                wait_until="domcontentloaded",
+                timeout=18000,
+            )
+            for _ in range(15):
+                page.wait_for_timeout(1000)
+                if daily or any(st >= 400 for st in statuses):
+                    break
+            if daily:
+                page.wait_for_timeout(400)
+        except Exception as e:
+            return {"mid": mid, "error": f"nav_{type(e).__name__}"}
+        finally:
             try:
-                pg.goto(f"https://charts.youtube.com/artist/{urllib.parse.quote(mid, safe='')}", wait_until="domcontentloaded", timeout=30000)
-                for _ in range(15):
-                    pg.wait_for_timeout(1000)
-                    if captured or any(st >= 400 for st in statuses):
-                        break
-                pg.wait_for_timeout(1500)
-            except Exception as e:
-                pg.remove_listener("response", on_status)
-                results[name] = {"error": f"nav_{type(e).__name__}"}
-                pg.remove_listener("response", on_art)
-                continue
-            pg.remove_listener("response", on_art)
-            try:
-                pg.remove_listener("response", on_status)
+                page.remove_listener("response", on_art)
             except Exception:
                 pass
-            daily: Dict[str, int] = {}
+        if daily:
+            return {"mid": mid, "daily_views": dict(sorted(daily.items()))}
+        if any(st == 404 for st in statuses):
+            return {"mid": mid, "error": "browse_404_bad_mid"}
+        if any(st == 429 for st in statuses):
+            return {"mid": mid, "error": "browse_429"}
+        if any(st >= 400 for st in statuses):
+            return {"mid": mid, "error": f"browse_http_{statuses[-1]}"}
+        return {"mid": mid, "error": "no_daily_views"}
 
-            def scan(o):
-                if isinstance(o, dict):
-                    for dk in ("date", "day", "startDate", "timePeriod"):
-                        if dk in o and isinstance(o[dk], str) and re.match(r"^\d{4}-?\d{2}-?\d{2}", o[dk]):
-                            for vk in ("views", "viewCount", "count", "value"):
-                                if vk in o:
-                                    try:
-                                        v = int(str(o[vk]).replace(",", ""))
-                                        d = o[dk][:10]
-                                        if len(d) == 8 and "-" not in d:
-                                            d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
-                                        if v > 10000:
-                                            daily[d] = max(daily.get(d, 0), v)
-                                    except Exception:
-                                        pass
-                    for v in o.values():
-                        scan(v)
-                elif isinstance(o, list):
-                    for x in o:
-                        scan(x)
-            for c in captured:
-                scan(c)
-            if daily:
-                results[name] = {"mid": mid, "daily_views": dict(sorted(daily.items()))}
-            else:
-                results[name] = {"mid": mid, "error": "browse_404_bad_mid" if any(st == 404 for st in statuses) else "no_daily_views"}
-                retry.append(name)
-            time.sleep(1.5)
-          pending = retry
-          if pending and attempt == 0:
-            time.sleep(5.0)
-        b.close()
+    def _run_batch(ctx_obj):
+        for idx, name in enumerate(names):
+            page = ctx_obj.new_page()
+            try:
+                results[name] = _fetch_one(page, name)
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            if idx + 1 < len(names):
+                time.sleep(0.8)
+
+    if pg is not None:
+        _run_batch(pg.context)
+    else:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            b, ctx_obj, _page = _launch_yt_browser(p)
+            try:
+                _run_batch(ctx_obj)
+            finally:
+                b.close()
     return results
 
 
 def refresh_yt(cache: Dict[str, Any], markets: List[Dict[str, Any]], now: float, errors: List[str]) -> None:
-    if now - cache.get("yt_last", 0) < YT_REFRESH_S:
-        return
+    """Incrementally refresh up to YT_BATCH_SIZE stalest artists per cycle using one shared
+    headless Chrome instance, persisting oracle_cache_nw.json after every batch so cycles stay
+    fast (<45s) and partial progress is never lost on restart."""
     artists = set()
     for m in markets:
         if m["_series"] in ("KXYTVIEWSW", "KXYTVIEWSHIGH"):
@@ -438,20 +506,48 @@ def refresh_yt(cache: Dict[str, Any], markets: List[Dict[str, Any]], now: float,
     if not artists:
         cache["yt_last"] = now
         return
+
+    yt_cache = cache.setdefault("yt", {})
+    attempts = cache.setdefault("yt_attempt_ts", {})
+    due = []
+    for a in sorted(artists):
+        rec = yt_cache.get(a) or {}
+        fetched_ts = float(rec.get("fetched_ts", 0) or 0)
+        last_try = float(attempts.get(a, 0) or 0)
+        if (now - fetched_ts) >= YT_REFRESH_S and (now - last_try) >= YT_RETRY_COOLDOWN_S:
+            due.append((fetched_ts, a))
+    if not due:
+        return
+    due.sort(key=lambda x: (x[0], x[1]))
+    batch = [a for _, a in due[:YT_BATCH_SIZE]]
+
     try:
-        mids = discover_yt_mids(cache)
-        res = fetch_yt_daily(sorted(artists), mids)
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            b, _ctx, pg = _launch_yt_browser(p)
+            try:
+                mids = discover_yt_mids(cache, pg=pg)
+                res = fetch_yt_daily(batch, mids, pg=pg)
+            finally:
+                b.close()
     except Exception as e:
         errors.append(f"yt_oracle: {type(e).__name__}")
-        cache["yt_last"] = now - YT_REFRESH_S + 10 * 60  # retry in ~10 min
+        ts_err = time.time()
+        for a in batch:
+            attempts[a] = ts_err
+        save_cache(cache)
         return
-    for a, r in res.items():
+
+    ts_done = time.time()
+    for a in batch:
+        attempts[a] = ts_done
+        r = res.get(a) or {"error": "missing_result"}
         if r.get("daily_views"):
-            cache["yt"][a] = {"mid": r.get("mid"), "daily_views": r["daily_views"], "fetched_ts": time.time()}
+            yt_cache[a] = {"mid": r.get("mid"), "daily_views": r["daily_views"], "fetched_ts": ts_done}
         else:
             errors.append(f"yt_oracle {a}: {r.get('error')}")
-    cache["yt_last"] = now
-
+    cache["yt_last"] = ts_done
+    save_cache(cache)
 
 def yt_event_oracle(cache: Dict[str, Any], artist: str, w_start: Optional[str], w_end_ts: float, now: float) -> Optional[Dict[str, Any]]:
     rec = cache.get("yt", {}).get(artist)

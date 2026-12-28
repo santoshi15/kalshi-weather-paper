@@ -97,12 +97,17 @@ def fetch_yt_charts_artists(artist_names):
         browser = p.chromium.launch(
             headless=True,
             executable_path=(CHROME_PATH if os.path.exists(CHROME_PATH) else None),
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"]
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
         )
         ctx = browser.new_context(
             viewport={"width": 1280, "height": 800},
+            locale="en-US",
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
+        try:
+            ctx.add_cookies([{"name": "SOCS", "value": "CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg", "domain": ".youtube.com", "path": "/"}])
+        except Exception:
+            pass
         page = ctx.new_page()
 
         # Step 1: Load weekly top artists to discover MIDs for all top 100 global artists
