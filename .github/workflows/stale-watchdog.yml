@@ -5,6 +5,9 @@ name: stale-watchdog
 # 2. Fetches v1, v2, and RT/YouTube live snapshots from GitHub Pages.
 # 3. Fires the "Kalshi Paper Event Wake" webhook ONLY if any snapshot is stale > 25 min
 #    (meaning GitHub Actions itself failed to self-heal).
+# 4. Checks the YouTube oracle end-to-end (box yt_oracle_pusher -> Neon yt_oracle_live.json ->
+#    engine_nw -> snapshot_nw.json oracles.yt): if the newest fetched_utc is > 90 min old
+#    (or oracles.yt is empty), fires the same webhook with event yt_oracle_stale.
 
 on:
   schedule:
@@ -40,6 +43,7 @@ jobs:
           KALSHI_WAKE_WEBHOOK_SECRET: ${{ secrets.KALSHI_WAKE_WEBHOOK_SECRET }}
           WAKE_URL: https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7
           STALE_MIN: "25"
+          YT_STALE_MIN: "90"
         run: |
           python3 - <<'PY'
           import json, os, sys, time, urllib.request
@@ -77,34 +81,93 @@ jobs:
 
           print(f"checked_utc={now.isoformat()} v1_age_min={ages['v1']} v2_age_min={ages['v2']} nw_age_min={ages['nw']} errors={errors or 'none'}")
           stale = bool(errors) or any(a is None or a > STALE for a in ages.values())
+          rc = 0
+
+          def post_wake(body):
+              secret = os.environ.get("KALSHI_WAKE_WEBHOOK_SECRET", "")
+              if not secret:
+                  print("ERROR: KALSHI_WAKE_WEBHOOK_SECRET not set; cannot wake")
+                  return False
+              req = urllib.request.Request(
+                  os.environ["WAKE_URL"],
+                  data=json.dumps(body).encode("utf-8"),
+                  method="POST",
+                  headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json", "User-Agent": "kalshi-paper-stale-watchdog"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print(f"{body['event']}: webhook posted, http {r.status}")
+                      return True
+              except Exception as e:
+                  print(f"ERROR: webhook POST failed ({body['event']}): {type(e).__name__}: {str(e)[:160]}")
+                  return False
+
           if not stale:
               print("OK: snapshots fresh")
-              sys.exit(0)
+          else:
+              body = {
+                  "event": "stale_snapshot",
+                  "v1_age_min": ages["v1"],
+                  "v2_age_min": ages["v2"],
+                  "nw_age_min": ages["nw"],
+                  "stale": [k for k, a in ages.items() if a is None or a > STALE],
+                  "checked_utc": now.isoformat(),
+              }
+              if errors:
+                  body["errors"] = errors
+              if not post_wake(body):
+                  rc = 1
 
-          body = {
-              "event": "stale_snapshot",
-              "v1_age_min": ages["v1"],
-              "v2_age_min": ages["v2"],
-              "nw_age_min": ages["nw"],
-              "stale": [k for k, a in ages.items() if a is None or a > STALE],
-              "checked_utc": now.isoformat(),
-          }
-          if errors:
-              body["errors"] = errors
-          secret = os.environ.get("KALSHI_WAKE_WEBHOOK_SECRET", "")
-          if not secret:
-              print("ERROR: KALSHI_WAKE_WEBHOOK_SECRET not set; cannot wake")
-              sys.exit(1)
-          req = urllib.request.Request(
-              os.environ["WAKE_URL"],
-              data=json.dumps(body).encode("utf-8"),
-              method="POST",
-              headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json", "User-Agent": "kalshi-paper-stale-watchdog"},
-          )
+          # --- YouTube oracle freshness (box pusher -> Neon -> engine_nw -> snapshot_nw.json) ---
+          YT_STALE = float(os.environ.get("YT_STALE_MIN", "90"))
+          yt_age, yt_oldest_age, yt_fresh, yt_n, yt_reason = None, None, None, 0, None
+          nw_data = None
           try:
+              url = f"{BASE}snapshot_nw.json?cb={int(time.time()*1000)}"
+              req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "kalshi-paper-stale-watchdog"})
               with urllib.request.urlopen(req, timeout=30) as r:
-                  print(f"STALE: webhook posted, http {r.status}")
+                  nw_data = json.loads(r.read().decode("utf-8"))
           except Exception as e:
-              print(f"ERROR: webhook POST failed: {type(e).__name__}: {str(e)[:160]}")
-              sys.exit(1)
+              yt_reason = f"snapshot_nw_fetch_failed: {type(e).__name__}: {str(e)[:120]}"
+          if nw_data is not None:
+              yt = ((nw_data.get("oracles") or {}).get("yt")) or {}
+              parsed = []
+              if isinstance(yt, dict):
+                  yt_n = len(yt)
+                  for v in yt.values():
+                      f = v.get("fetched_utc") if isinstance(v, dict) else None
+                      if not f:
+                          continue
+                      try:
+                          parsed.append((parse_ts(f), str(f)))
+                      except Exception:
+                          pass
+              if not parsed:
+                  yt_reason = "oracles.yt empty or no fetched_utc"
+              else:
+                  newest = max(parsed)
+                  oldest = min(parsed)
+                  yt_fresh = newest[1]
+                  yt_age = round((now - newest[0]).total_seconds() / 60.0, 2)
+                  yt_oldest_age = round((now - oldest[0]).total_seconds() / 60.0, 2)
+          yt_stale = yt_reason is not None or yt_age is None or yt_age > YT_STALE
+          print(f"yt_oracle: artists={yt_n} freshest_utc={yt_fresh} newest_age_min={yt_age} oldest_age_min={yt_oldest_age} limit_min={YT_STALE:g} reason={yt_reason or 'none'}")
+          if not yt_stale:
+              print("OK: yt oracle fresh")
+          elif nw_data is None and stale:
+              # snapshot_nw itself unreachable and already reported via stale_snapshot; don't double-wake.
+              print("YT: snapshot_nw unavailable; covered by stale_snapshot wake")
+          else:
+              if not post_wake({
+                  "event": "yt_oracle_stale",
+                  "age_minutes": yt_age,
+                  "freshest_utc": yt_fresh,
+                  "oldest_age_minutes": yt_oldest_age,
+                  "artists": yt_n,
+                  "reason": yt_reason,
+                  "checked_utc": now.isoformat(),
+                  "source": "stale-watchdog",
+              }):
+                  rc = 1
+          sys.exit(rc)
           PY
