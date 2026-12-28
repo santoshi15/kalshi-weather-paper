@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Continuous Live Paper-Trading Engine v2.0 for Kalshi Weather Markets.
+Continuous Live Paper-Trading Engine v2.1 for Kalshi Weather Markets.
 
 STRICTLY READ-ONLY / PAPER TRADING ONLY:
 - Zero live order submission (only public GET requests to Kalshi REST API)
@@ -16,6 +16,7 @@ import collections
 import datetime as dt
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -37,6 +38,7 @@ from paper_trader_v2.stations_v2 import (
     resolve_station_v2,
 )
 from paper_trader_v2.strategies_v2_frozen import (
+    ENGINE_VERSION_V2,
     FROZEN_STRATEGIES_V2,
     PAPER_ACCOUNTS_V2,
     StrategyConfigV2,
@@ -75,13 +77,12 @@ MAX_WORKERS = 6
 
 # Strategy evaluation priority order (highest conviction gets the single slot per ticker)
 STRATEGY_PRIORITY = [
-    "S8_KXRAIN_ASOS_LOCKIN_v2.0",
-    "S2_KXRAIN_MKR_95_98_v2.0",
-    "S1_KXRAIN_MKR_NO_70_94_v2.0",
-    "S5_KXHIGH_POSTPEAK_95_98_v2.0",
-    "S6_KXLOW_POSTLOW_95_98_v2.0",
-    "S7_KXTEMP_AFT_EVE_NO_85_98_v2.0",
-    "S9_KXLOW_MID_NO_30_74_v2.0",
+    "S8_KXRAIN_ASOS_LOCKIN_v2.1",
+    "S2_KXRAIN_MKR_95_98_v2.1",
+    "S1_KXRAIN_MKR_NO_70_94_v2.1",
+    "S5_KXHIGH_POSTPEAK_95_98_v2.1",
+    "S6_KXLOW_POSTLOW_95_98_v2.1",
+    "S7_KXTEMP_AFT_EVE_NO_85_98_v2.1",
 ]
 
 logging.basicConfig(
@@ -111,20 +112,28 @@ _MONTHS = {
     "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
     "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
 }
-_DATE_RE = re.compile(r"-(d{2})([A-Z]{3})(d{2})")
+_DATE_RE = re.compile(r"-(\d{2})([A-Z]{3})(\d{2})")
 
 
-def parse_target_date(ticker: str, close_time_iso: Optional[str]) -> dt.date:
+def parse_target_date(ticker: str, close_time_iso: Optional[str] = None) -> Optional[dt.date]:
+    """Strictly fail-closed Kalshi weather ticker target-date parser.
+    Matches -YYMMMDD (e.g. -26DEC28). Returns None on any unparseable or invalid date;
+    NEVER falls back to close_time_iso or UTC today (which silently shifts US markets +1 day).
+    """
+    if not ticker or not isinstance(ticker, str):
+        return None
     m = _DATE_RE.search(ticker.upper())
-    if m:
-        yy, mon, dd = int(m.group(1)), _MONTHS.get(m.group(2), 1), int(m.group(3))
-        try:
-            return dt.date(2000 + yy, mon, dd)
-        except ValueError:
-            pass
-    if close_time_iso:
-        return dt.datetime.fromisoformat(close_time_iso.replace("Z", "+00:00")).date()
-    return dt.datetime.now(dt.timezone.utc).date()
+    if not m:
+        return None
+    yy = int(m.group(1))
+    mon = _MONTHS.get(m.group(2))
+    dd = int(m.group(3))
+    if mon is None:
+        return None
+    try:
+        return dt.date(2000 + yy, mon, dd)
+    except ValueError:
+        return None
 
 
 def fval(x) -> Optional[float]:
@@ -138,6 +147,16 @@ def fval(x) -> Optional[float]:
 
 class ReadOnlyKalshiClient:
     """Strictly read-only GET-only client for public Kalshi REST endpoints."""
+
+    def __init__(self):
+        self.sess = requests.Session()
+        self.sess.headers.update({"User-Agent": USER_AGENT})
+        self.hits_429 = 0
+        self.errors = 0
+
+    def get(self, path: str, params: Optional[dict] = None, timeout: int = 20) -> Optional[dict]:
+        url = f"{BASE_URL}{path}"
+        backoff = 1.0
 
     def __init__(self):
         self.sess = requests.Session()
@@ -381,8 +400,11 @@ class WeatherIntelCacheV2:
         return self.stale_map.get(station_code, (True, 999.0))
 
     def extract_daily_forecast(
-        self, station_code: str, target_date: dt.date
+        self, station_code: str, target_date: dt.date, min_lst_hour: Optional[int] = None
     ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Extract multi-model daily high, low, and calibrated PoP+continuous precip rain probability.
+        When min_lst_hour is provided (0..23), computes rain probability over remaining LST hours only.
+        """
         fdata = self.fcst_cache.get(station_code)
         st = STATIONS_V2.get(station_code)
         if not fdata or not st:
@@ -395,36 +417,52 @@ class WeatherIntelCacheV2:
         day_start, day_end = lst_day_window_utc(st, target_date)
         highs: List[float] = []
         lows: List[float] = []
-        rain_votes: List[float] = []
+        model_rain_probs: List[float] = []
 
         for model in LIVE_MODELS:
             t_arr = hourly.get(f"temperature_2m_{model}")
             p_arr = hourly.get(f"precipitation_{model}")
-            if not t_arr:
+            pop_arr = hourly.get(f"precipitation_probability_{model}")
+            if not t_arr and not p_arr and not pop_arr:
                 continue
             day_temps = []
-            day_prcp = 0.0
+            rem_prcp = 0.0
+            rem_pops: List[float] = []
+            has_prcp_val = False
             for idx, ts_str in enumerate(times):
                 try:
                     t_utc = dt.datetime.fromisoformat(ts_str).replace(tzinfo=dt.timezone.utc)
                 except Exception:
                     continue
                 if day_start <= t_utc < day_end:
-                    if idx < len(t_arr) and t_arr[idx] is not None:
+                    lst_h = int((t_utc - day_start).total_seconds() // 3600)
+                    if t_arr and idx < len(t_arr) and t_arr[idx] is not None:
                         day_temps.append(float(t_arr[idx]))
-                    if p_arr and idx < len(p_arr) and p_arr[idx] is not None:
-                        day_prcp += float(p_arr[idx])
+                    if min_lst_hour is None or lst_h >= min_lst_hour:
+                        if p_arr and idx < len(p_arr) and p_arr[idx] is not None:
+                            rem_prcp += max(0.0, float(p_arr[idx]))
+                            has_prcp_val = True
+                        if pop_arr and idx < len(pop_arr) and pop_arr[idx] is not None:
+                            rem_pops.append(max(0.0, min(1.0, float(pop_arr[idx]) / 100.0)))
             if day_temps:
                 highs.append(max(day_temps))
                 lows.append(min(day_temps))
-            if p_arr:
-                rain_votes.append(1.0 if day_prcp >= 0.01 else 0.0)
+            if has_prcp_val or rem_pops:
+                prcp_p = (1.0 - math.exp(-rem_prcp / 0.015)) if rem_prcp > 0.0 else 0.0
+                if rem_pops:
+                    max_pop = max(rem_pops)
+                    m_p = 0.55 * max_pop + 0.45 * prcp_p
+                else:
+                    m_p = prcp_p
+                if rem_prcp >= 0.01:
+                    m_p = max(m_p, 0.60)
+                model_rain_probs.append(max(0.0, min(1.0, m_p)))
 
         fcst_high = round(sum(highs) / len(highs), 2) if highs else None
         fcst_low = round(sum(lows) / len(lows), 2) if lows else None
-        if rain_votes:
-            raw_p = sum(rain_votes) / len(rain_votes)
-            fcst_rain = round(max(0.03, min(0.97, 0.85 * raw_p + 0.075)), 4)
+        if model_rain_probs:
+            mean_p = sum(model_rain_probs) / len(model_rain_probs)
+            fcst_rain = round(max(0.01, min(0.98, mean_p)), 4)
         else:
             fcst_rain = None
         return fcst_high, fcst_low, fcst_rain
@@ -476,14 +514,33 @@ class WeatherIntelCacheV2:
         cap_s = fval(market.get("cap_strike"))
 
         if family == "KXRAIN":
+            if fcst_rain is None and (summ is None or not summ.has_measurable_precip):
+                return None, "No rain forecast"
             base_p = fcst_rain if fcst_rain is not None else 0.25
-            fair_yes = condition_rain_intraday(base_p, summ, p_map, lst_hour_now)
-            if summ and summ.has_measurable_precip:
+            if lst_hour_now < 0.0:
+                fair_yes = base_p
+                note = f"Pre-day (LST {lst_hour_now:+.1f}h); fcst_p={base_p*100:.0f}%"
+            elif summ is None or summ.n_obs == 0:
+                fair_yes = base_p
+                note = f"No ASOS obs; fcst_p={base_p*100:.0f}%"
+            elif summ.has_measurable_precip:
+                fair_yes = 0.995
                 note = f"ASOS LOCKIN >=0.01in (1h={summ.precip_1h_sum_in:.2f}in)"
-            elif summ and summ.has_trace_precip:
-                note = f"ASOS Trace only; fcst_p={base_p*100:.0f}%"
             else:
-                note = f"ASOS Dry; fcst_p={base_p*100:.0f}%"
+                rem_start_h = int(math.ceil(max(0.0, lst_hour_now)))
+                if rem_start_h >= 24:
+                    p_rem = 0.003
+                else:
+                    _, _, rem_fcst_p = self.extract_daily_forecast(
+                        station.code, target_date, min_lst_hour=rem_start_h
+                    )
+                    p_rem = rem_fcst_p if rem_fcst_p is not None else condition_rain_intraday(base_p, summ, p_map, lst_hour_now)
+                floor = 0.036 if summ.has_trace_precip else 0.0033
+                fair_yes = max(0.003, min(0.995, 1.0 - (1.0 - floor) * (1.0 - p_rem)))
+                if summ.has_trace_precip:
+                    note = f"ASOS Trace (n={summ.n_obs}); rem_p={p_rem*100:.0f}%"
+                else:
+                    note = f"ASOS Dry (n={summ.n_obs}); rem_p={p_rem*100:.0f}%"
             return fair_yes, note
 
         if family == "KXHIGH":
@@ -558,12 +615,34 @@ def evaluate_strategy_candidate_v2(
         results.append(("no", None, 0.90, fair_yes or 0.5, 0.0, "LOCAL_HOUR_OUT_OF_RANGE", None))
         return results
 
+    # 2b. Same-day-only guard (hard-blocks pre-day entries before LST 00:00)
+    tdate: Optional[dt.date] = market.get("_target_date")
+    if strat.same_day_only and tdate is not None:
+        day_start, _ = lst_day_window_utc(st, tdate)
+        lst_hour_now = (now_utc - day_start).total_seconds() / 3600.0
+        if lst_hour_now < 0.0:
+            results.append((strat.allowed_sides[0], None, 0.0, fair_yes or 0.5, 0.0, "PRE_DAY_BANNED", None))
+            return results
+
     # 3. Stale weather guard
     if station_stale:
         results.append((strat.allowed_sides[0], None, 0.0, fair_yes or 0.5, 0.0, "STATION_STALE", None))
         return results
 
-    # 4. S8_v2 ASOS measurable liquid precip lock-in gate
+    # 3b. Hard live-obs guard (blocks entries when target-day ASOS observations are missing)
+    if strat.require_live_obs:
+        has_obs = bool(summ is not None and summ.n_obs > 0)
+        if has_obs and strat.family == "KXHIGH":
+            has_obs = summ.best_max_f is not None
+        elif has_obs and strat.family == "KXLOW":
+            has_obs = summ.best_min_f is not None
+        elif has_obs and strat.family == "KXTEMP":
+            has_obs = summ.latest_temp_f is not None
+        if not has_obs:
+            results.append((strat.allowed_sides[0], None, 0.0, fair_yes or 0.5, 0.0, "NO_LIVE_OBS", None))
+            return results
+
+    # 4. S8 ASOS measurable liquid precip lock-in gate
     if strat.require_asos_precip_lockin:
         if not (summ and summ.has_measurable_precip):
             return []
@@ -600,15 +679,18 @@ def evaluate_strategy_candidate_v2(
         fair_side = fair_yes if side == "yes" else (1.0 - fair_yes)
         subtag = None
 
-        # S1_v2: NO-first dry-bias rain maker (never short rain if ASOS already printed >=0.01in)
-        if strat.strategy_id == "S1_KXRAIN_MKR_NO_70_94_v2.0":
+        # S1: NO-first dry-bias rain maker (never short rain if ASOS printed measurable or trace precip)
+        if strat.strategy_id.startswith("S1_KXRAIN_MKR_NO_70_94"):
             if summ and summ.has_measurable_precip:
                 results.append((side, "DRY_NO", price, fair_side, (fair_side - price) * 100, "ASOS_ALREADY_RAINED", None))
                 continue
+            if summ and summ.has_trace_precip:
+                results.append((side, "DRY_NO", price, fair_side, (fair_side - price) * 100, "ASOS_TRACE_PRECIP", None))
+                continue
             subtag = "DRY_NO"
 
-        # S2_v2: split LOCKIN_YES vs DRY_NO
-        if strat.strategy_id == "S2_KXRAIN_MKR_95_98_v2.0":
+        # S2: split LOCKIN_YES vs DRY_NO
+        if strat.strategy_id.startswith("S2_KXRAIN_MKR_95_98"):
             if side == "yes":
                 if summ and summ.has_measurable_precip:
                     subtag = "LOCKIN_YES"
@@ -656,6 +738,10 @@ def evaluate_strategy_candidate_v2(
 
         if edge_c < strat.min_edge_cents:
             results.append((side, subtag, price, fair_side, edge_c, "INSUFFICIENT_EDGE", None))
+            continue
+
+        if strat.max_edge_cents is not None and edge_c > strat.max_edge_cents:
+            results.append((side, subtag, price, fair_side, edge_c, "EDGE_GT_MAX_DISAGREEMENT", None))
             continue
 
         results.append((side, subtag, price, fair_side, edge_c, None, weather_note))
@@ -720,7 +806,11 @@ class PaperTradingEngineV2:
                     m["_series"] = ser
                     m["_station"] = st
                     m["_hrs_to_close"] = hrs
-                    m["_target_date"] = parse_target_date(m["ticker"], close_str)
+                    tdate = parse_target_date(m["ticker"], close_str)
+                    if tdate is None:
+                        log.warning("Fail-closed skip: unparseable target date in ticker %s", m["ticker"])
+                        continue
+                    m["_target_date"] = tdate
                     found.append(m)
         return found
 
@@ -834,7 +924,7 @@ class PaperTradingEngineV2:
         opps_found = 0
         orders_placed = 0
         fills_count = 0
-        cancels_count = 0
+        cancels_count = self.broker.cancel_disabled_strategy_orders()
 
         ordered_strats = [FROZEN_STRATEGIES_V2[sid] for sid in STRATEGY_PRIORITY if sid in FROZEN_STRATEGIES_V2]
 
@@ -852,6 +942,7 @@ class PaperTradingEngineV2:
             station_stale, _ = self.weather.is_station_stale(st.code)
             summ = self.weather.obs_cache.get((st.code, tdate))
             asos_precip = bool(summ and summ.has_measurable_precip)
+            asos_trace = bool(summ and summ.has_trace_precip)
             slope_1h = self.weather.temp_slope_1h.get(st.code)
 
             fair_yes, weather_note = self.weather.compute_fair_yes_and_note(fam, st, tdate, m, now_utc)
@@ -863,6 +954,7 @@ class PaperTradingEngineV2:
                 current_fair_yes=fair_yes,
                 station_stale=station_stale,
                 asos_has_precip=asos_precip,
+                asos_has_trace=asos_trace,
             )
 
             latest_tr_ts = max((tr.ts_epoch for tr in trades), default=time.time())
@@ -1041,7 +1133,7 @@ class PaperTradingEngineV2:
                 cycle_429,
                 stale_stations,
                 "healthy" if cycle_err == 0 else "degraded",
-                json.dumps({"total_open_discovered": len(markets), "version": "v2.0"}),
+                json.dumps({"total_open_discovered": len(markets), "version": ENGINE_VERSION_V2}),
             ),
         )
         self.broker.conn.commit()
@@ -1080,8 +1172,8 @@ class PaperTradingEngineV2:
         with open(PID_PATH, "w") as f:
             f.write(str(os.getpid()))
         log.info(
-            "Kalshi Weather Paper-Trading Engine v2.0 STARTED (PID=%d, DB=%s, strategies=%d, stations=%d)",
-            os.getpid(), self.broker.db_path, len(FROZEN_STRATEGIES_V2), len(STATIONS_V2),
+            "Kalshi Weather Paper-Trading Engine %s STARTED (PID=%d, DB=%s, strategies=%d, stations=%d)",
+            ENGINE_VERSION_V2, os.getpid(), self.broker.db_path, len(FROZEN_STRATEGIES_V2), len(STATIONS_V2),
         )
         try:
             while not _STOP:
@@ -1098,7 +1190,7 @@ class PaperTradingEngineV2:
                     sleep_left -= step
         finally:
             self.broker.close()
-            log.info("Kalshi Weather Paper-Trading Engine v2.0 STOPPED cleanly.")
+            log.info("Kalshi Weather Paper-Trading Engine %s STOPPED cleanly.", ENGINE_VERSION_V2)
 
 
 if __name__ == "__main__":

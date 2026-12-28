@@ -44,6 +44,10 @@ jobs:
           python3 -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Pre-run fail-closed ticker & Weather v2.1 test gate
+        run: |
+          python3 -m unittest tests/test_ticker_parsing.py -v
+
       - name: Check system Chrome (fallback to Playwright Chromium only if missing)
         run: |
           if [ -x /usr/bin/google-chrome ]; then

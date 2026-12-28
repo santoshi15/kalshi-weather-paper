@@ -511,7 +511,7 @@ def fetch_live_forecasts(station: StationMeta) -> dict:
     url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={station.lat}&longitude={station.lon}"
-        "&hourly=temperature_2m,precipitation"
+        "&hourly=temperature_2m,precipitation,precipitation_probability"
         f"&models={','.join(LIVE_MODELS)}"
         "&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=UTC&forecast_days=3"
     )

@@ -43,7 +43,7 @@ from paper_trader_v2.strategies_v2_frozen import (
 
 
 class PaperBrokerV2(PaperBroker):
-    """v2.0 Paper Broker with strict cross-strategy ticker uniqueness & v2.0 risk caps."""
+    """v2.1 Paper Broker with strict cross-strategy ticker uniqueness, region count caps & v2.1 risk caps."""
 
     def _register_frozen_strategies(self) -> None:
         now = utc_now_iso()
@@ -73,8 +73,20 @@ class PaperBrokerV2(PaperBroker):
                 raise RuntimeError(
                     f"FROZEN STRATEGY IMMUTABILITY VIOLATION for {sid}: "
                     f"DB hash={row['config_hash']} != code hash={cfg.config_hash}. "
-                    f"Bump version (e.g. v2.1) instead of mutating a frozen v2.0 strategy!"
+                    f"Bump version (e.g. v2.2) instead of mutating a frozen strategy!"
                 )
+            else:
+                self.conn.execute(
+                    "UPDATE strategy_versions SET enabled = 1 WHERE strategy_id = ?", (sid,)
+                )
+        # Disable any legacy/retired strategies (e.g. v2.0 / S9) not in FROZEN_STRATEGIES_V2
+        active_ids = tuple(FROZEN_STRATEGIES_V2.keys())
+        if active_ids:
+            placeholders = ",".join("?" for _ in active_ids)
+            self.conn.execute(
+                f"UPDATE strategy_versions SET enabled = 0 WHERE strategy_id NOT IN ({placeholders})",
+                active_ids,
+            )
         self.conn.commit()
 
     def _init_accounts(self) -> None:
@@ -179,6 +191,29 @@ class PaperBrokerV2(PaperBroker):
             ev_exp[e] = ev_exp.get(e, 0.0) + amt
         return reg_exp, ev_exp
 
+    def get_strategy_region_position_counts(
+        self, account_id: str, strategy_id: str
+    ) -> Dict[str, int]:
+        """Return count of distinct active tickers (open/partial orders + open positions) per region."""
+        reg_tickers: Dict[str, set] = {}
+        for row in self.conn.execute(
+            """
+            SELECT region, ticker FROM orders
+            WHERE account_id = ? AND strategy_id = ? AND status IN ('open', 'partial')
+            """,
+            (account_id, strategy_id),
+        ):
+            reg_tickers.setdefault(row["region"], set()).add(row["ticker"])
+        for row in self.conn.execute(
+            """
+            SELECT region, ticker FROM positions
+            WHERE account_id = ? AND strategy_id = ? AND status = 'open'
+            """,
+            (account_id, strategy_id),
+        ):
+            reg_tickers.setdefault(row["region"], set()).add(row["ticker"])
+        return {r: len(ts) for r, ts in reg_tickers.items()}
+
     def compute_order_qty_v2(
         self,
         account_id: str,
@@ -229,7 +264,11 @@ class PaperBrokerV2(PaperBroker):
         if strategy.per_position_cap_usd is not None:
             target_usd = min(target_usd, strategy.per_position_cap_usd)
 
-        # 5. Global & strategy per-region cap (15% of equity; $150 for S1_v2)
+        # 5. Global & strategy per-region cap + synoptic cluster max cities/region
+        if strategy.max_positions_per_region is not None:
+            s_reg_counts = self.get_strategy_region_position_counts(account_id, strategy.strategy_id)
+            if s_reg_counts.get(region, 0) >= strategy.max_positions_per_region:
+                return 0, "REGION_MAX_POSITIONS_EXCEEDED"
         reg_cap_rem = max(0.0, eq * cfg.max_region_pct - reg_exp.get(region, 0.0))
         if strategy.per_region_cap_usd is not None:
             s_reg_rem = max(0.0, strategy.per_region_cap_usd - s_reg_exp.get(region, 0.0))
@@ -491,6 +530,19 @@ class PaperBrokerV2(PaperBroker):
         self.conn.commit()
         return order_id, total_filled, avg_price
 
+    def cancel_disabled_strategy_orders(self) -> int:
+        """Cancel any open/partial resting orders belonging to disabled/retired strategies."""
+        active_ids = set(FROZEN_STRATEGIES_V2.keys())
+        rows = self.conn.execute(
+            "SELECT order_id, strategy_id FROM orders WHERE status IN ('open', 'partial')"
+        ).fetchall()
+        canceled = 0
+        for r in rows:
+            if r["strategy_id"] not in active_ids:
+                self.cancel_order(r["order_id"], "STRATEGY_DISABLED_V2_1")
+                canceled += 1
+        return canceled
+
     def cancel_stale_or_invalid_orders(
         self,
         ticker: str,
@@ -498,8 +550,9 @@ class PaperBrokerV2(PaperBroker):
         current_fair_yes: Optional[float],
         station_stale: bool,
         asos_has_precip: bool,
+        asos_has_trace: bool = False,
     ) -> int:
-        """Cancel resting v2.0 maker orders when tape jumps >=3c, station goes stale, or edge vanishes."""
+        """Cancel resting v2.1 maker orders when strategy disabled, tape jumps >=3c, station goes stale, trace/precip hits, or forecast turns wetter."""
         orders = self.conn.execute(
             """
             SELECT * FROM orders
@@ -517,17 +570,23 @@ class PaperBrokerV2(PaperBroker):
             cur_bid = book.best_yes_bid if side == "yes" else book.best_no_bid
 
             reason = None
-            if station_stale:
+            if strat is None:
+                reason = "STRATEGY_DISABLED_V2_1"
+            elif station_stale:
                 reason = "STATION_STALE_CANCEL"
             elif o["family"] == "KXRAIN" and side == "no" and asos_has_precip:
                 reason = "ASOS_PRECIP_LOCKIN_CANCEL_NO"
+            elif o["family"] == "KXRAIN" and side == "no" and asos_has_trace:
+                reason = "ASOS_TRACE_PRECIP_CANCEL_NO"
             elif cur_bid is not None and abs(cur_bid - lim) >= jump_thresh - 1e-6:
                 reason = f"STALE_JUMP_CANCEL (bid={cur_bid:.2f} vs lim={lim:.2f})"
             elif current_fair_yes is not None:
                 cur_fair_side = current_fair_yes if side == "yes" else (1.0 - current_fair_yes)
-                if cur_fair_side < lim:
+                if o["family"] == "KXRAIN" and side == "no" and current_fair_yes >= 0.30:
+                    reason = f"WETTER_FORECAST_CANCEL_NO (rain_p={current_fair_yes:.3f})"
+                elif cur_fair_side < lim:
                     reason = f"FAIR_PROB_DROP_CANCEL (fair={cur_fair_side:.3f} < lim={lim:.2f})"
-                elif strat and strat.reject_below_confirm_prob and cur_fair_side < strat.reject_below_confirm_prob:
+                elif strat.reject_below_confirm_prob and cur_fair_side < strat.reject_below_confirm_prob:
                     reason = f"WEATHER_INVALIDATION_CANCEL (fair={cur_fair_side:.3f})"
 
             if reason:

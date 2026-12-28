@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """
-Frozen v2.0 Strategy Definitions, Exact Kalshi 2026-07-07 Fee Math,
-and v2.0 Paper Account Configurations.
+Frozen v2.1 Strategy Definitions, Exact Kalshi 2026-07-07 Fee Math,
+and v2.1 Paper Account Configurations.
 
 IMMUTABILITY GUARANTEE:
 Each strategy has a canonical SHA-256 config_hash computed over its exact
 parameter dictionary. Any future parameter change MUST bump the version
-(e.g., v2.1) so forward paper-trading records are never contaminated.
+(e.g., v2.2) so forward paper-trading records are never contaminated.
 
-KEY UPGRADES vs v1.0 (validated in research/v2_audit_and_ideas.md):
-1. S4_KXHIGH_NO_MKR_85_95 DROPPED completely.
-2. 99c quotes HARD-BANNED across all maker strategies (price_max <= 0.98) +
-   queue_ahead_init <= 1,500 filter.
-3. S1_v2: Daily KXRAIN Maker NO (70-94c), $35/city cap, $150/region cap,
-   NO-first dry-bias (no blind YES rain bets; no S1+S3 double-dipping).
-4. S7_v2: KXTEMP Afternoon/Evening Maker NO ONLY (12:00-23:00 local station time;
-   hard-ban 00:00-11:59 morning warmups), 85-98c, >=2.0F live temp margin or falling
-   1h slope, $25 hard cap.
-5. S9_NEW: KXLOW Mid-Range Maker NO (30-74c), $25/bracket, $50/event cap, >=3c edge.
-6. S8_v2: ASOS Rain Lock-In expanded to all 42 KXRAIN cities with 3-min METAR refresh.
-7. Portfolio Risk: Strict 1 position per ticker across ALL strategies; hard $25 (or 1%
-   equity) cap on any >=85c bet; 15% per-region cap.
+KEY UPGRADES IN v2.1 (over v2.0, validated Dec 28, 2026):
+1. S9_KXLOW_MID_NO_30_74 DISABLED completely (no new entries; existing open
+   Dec 28 v2.0 positions settle normally).
+2. Fixed critical ticker date regex bug (_DATE_RE) that shifted target_date +1 day
+   and caused 100% no-obs/no-2snTTT on KXLOW/KXHIGH and wrong-day ASOS Dry on KXRAIN.
+3. Hard live-obs guard (require_live_obs=True) blocking KXHIGH/KXLOW/KXTEMP/KXRAIN
+   entries whenever target-day station METAR observations are missing.
+4. S1_KXRAIN_MKR_NO_70_94_v2.1 overhaul (12-mo backtest +2.33% -> +6.43% ROI,
+   worst day -$125.95 -> -$50.34):
+   - Replaced 7.5%-floored binary vote with Open-Meteo precipitation_probability (PoP)
+     + continuous precip depth across all 5 live models.
+   - Same-day only (same_day_only=True, max_hrs_to_close=18.0h) with live ASOS obs.
+   - Model-vs-market disagreement cap (max_edge_cents=15.0c).
+   - Synoptic regional cluster cap: $25/city, $60/region, max 2 cities/region
+     (with SDF & LEX grouped into Midwest/Ohio Valley).
+   - Cancel-on-wetter-forecast & trace precip cancellation for resting NO orders.
+5. Maker Fee Audit (Dec 28, 2026): Verified 44/44 unique Kalshi weather series on
+   live Kalshi API -> 100% return fee_type="quadratic", fee_multiplier=1 ($0.00 maker fee).
 """
 from __future__ import annotations
 
@@ -31,12 +36,15 @@ from dataclasses import asdict, dataclass
 from typing import Dict, Optional, Tuple
 
 
+ENGINE_VERSION_V2 = "v2.1"
+
+
 # ==============================================================================
 # EXACT KALSHI 2026-07-07 QUADRATIC FEE SCHEDULE (fee_multiplier = 1)
 # ==============================================================================
 
 def kalshi_maker_fee(qty: int, price: float) -> float:
-    """All Kalshi weather series have $0.00 maker fees."""
+    """All 44 Kalshi weather series return fee_type='quadratic', fee_multiplier=1 ($0.00 maker fee)."""
     return 0.0
 
 
@@ -51,7 +59,7 @@ def kalshi_taker_fee(qty: int, price: float) -> float:
 
 
 # ==============================================================================
-# FROZEN v2.0 STRATEGY CONFIGURATIONS
+# FROZEN v2.1 STRATEGY CONFIGURATIONS
 # ==============================================================================
 
 @dataclass(frozen=True)
@@ -70,17 +78,22 @@ class StrategyConfigV2:
     min_qty: int
     stale_jump_cancel_cents: float
     weekday_only: bool
-    min_local_hour: Optional[int]             # e.g. 12 for S7_v2 (hard-ban 00:00-11:59)
-    max_local_hour: Optional[int]             # e.g. 23 for S7_v2
-    min_temp_margin_f: Optional[float]        # e.g. 2.0F for S7_v2
+    min_local_hour: Optional[int]             # e.g. 12 for S7 (hard-ban 00:00-11:59)
+    max_local_hour: Optional[int]             # e.g. 23 for S7
+    min_temp_margin_f: Optional[float]        # e.g. 2.0F for S7
     max_queue_ahead: Optional[int]            # e.g. 1500 for makers (no 30k graveyards)
-    per_position_cap_usd: Optional[float]     # e.g. $35 for S1_v2, $25 for S7_v2 & S9_NEW
-    per_event_cap_usd: Optional[float]        # e.g. $50 for S9_NEW
-    per_region_cap_usd: Optional[float]       # e.g. $150 for S1_v2
+    per_position_cap_usd: Optional[float]     # e.g. $25 for S1/S7
+    per_event_cap_usd: Optional[float]
+    per_region_cap_usd: Optional[float]       # e.g. $60 for S1_v2.1
     min_weather_confirm_prob: Optional[float]
     reject_below_confirm_prob: Optional[float]
     require_asos_precip_lockin: bool
     description: str
+    # v2.1 risk & weather-gating additions
+    max_edge_cents: Optional[float] = None            # e.g. 15.0c cap on model-vs-market disagreement
+    max_positions_per_region: Optional[int] = None    # e.g. 2 concurrent cities/region for S1_v2.1
+    require_live_obs: bool = False                    # hard-block entries when target-day ASOS obs missing
+    same_day_only: bool = False                       # hard-block pre-day entries (lst_hour_now < 0)
 
     @property
     def config_hash(self) -> str:
@@ -94,18 +107,18 @@ class StrategyConfigV2:
 
 
 FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
-    "S1_KXRAIN_MKR_NO_70_94_v2.0": StrategyConfigV2(
-        strategy_id="S1_KXRAIN_MKR_NO_70_94_v2.0",
-        version="v2.0",
-        name="KXRAIN Maker NO 70-94c (v2)",
+    "S1_KXRAIN_MKR_NO_70_94_v2.1": StrategyConfigV2(
+        strategy_id="S1_KXRAIN_MKR_NO_70_94_v2.1",
+        version="v2.1",
+        name="KXRAIN Maker NO 70-94c (v2.1)",
         family="KXRAIN",
         order_type="maker",
         allowed_sides=("no",),
         price_min=0.70,
         price_max=0.94,
         min_hrs_to_close=0.10,
-        max_hrs_to_close=36.0,
-        min_edge_cents=1.0,
+        max_hrs_to_close=18.0,
+        min_edge_cents=1.5,
         min_qty=5,
         stale_jump_cancel_cents=3.0,
         weekday_only=False,
@@ -113,17 +126,21 @@ FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
         max_local_hour=None,
         min_temp_margin_f=None,
         max_queue_ahead=1500,
-        per_position_cap_usd=35.0,
+        per_position_cap_usd=25.0,
         per_event_cap_usd=None,
-        per_region_cap_usd=150.0,
+        per_region_cap_usd=60.0,
         min_weather_confirm_prob=None,
         reject_below_confirm_prob=None,
         require_asos_precip_lockin=False,
-        description="$0-fee NO-first dry-bias maker on all 42 KXRAIN cities (70-94c), $35/city & $150/region caps, queue<=1500, strict 1-pos/ticker (no S1+S3 double-dip).",
+        max_edge_cents=15.0,
+        max_positions_per_region=2,
+        require_live_obs=True,
+        same_day_only=True,
+        description="$0-fee same-day (<=18h) NO-first dry-bias maker on 42 KXRAIN cities (70-94c), Open-Meteo PoP+precip model, live ASOS required, <=15c max edge cap, $25/city & $60/region & max 2 cities/region cluster cap.",
     ),
-    "S2_KXRAIN_MKR_95_98_v2.0": StrategyConfigV2(
-        strategy_id="S2_KXRAIN_MKR_95_98_v2.0",
-        version="v2.0",
+    "S2_KXRAIN_MKR_95_98_v2.1": StrategyConfigV2(
+        strategy_id="S2_KXRAIN_MKR_95_98_v2.1",
+        version="v2.1",
         name="KXRAIN Maker 95-98c (No 99c)",
         family="KXRAIN",
         order_type="maker",
@@ -142,15 +159,19 @@ FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
         max_queue_ahead=1500,
         per_position_cap_usd=25.0,
         per_event_cap_usd=None,
-        per_region_cap_usd=150.0,
+        per_region_cap_usd=75.0,
         min_weather_confirm_prob=0.95,
         reject_below_confirm_prob=0.90,
         require_asos_precip_lockin=False,
-        description="$0-fee KXRAIN maker 95-98c (99c hard-banned, queue<=1500): LOCKIN_YES when ASOS>=0.01in vs DRY_NO when dry.",
+        max_edge_cents=None,
+        max_positions_per_region=3,
+        require_live_obs=True,
+        same_day_only=True,
+        description="$0-fee same-day KXRAIN maker 95-98c (99c banned, queue<=1500, live ASOS required): LOCKIN_YES when ASOS>=0.01in vs DRY_NO when dry.",
     ),
-    "S5_KXHIGH_POSTPEAK_95_98_v2.0": StrategyConfigV2(
-        strategy_id="S5_KXHIGH_POSTPEAK_95_98_v2.0",
-        version="v2.0",
+    "S5_KXHIGH_POSTPEAK_95_98_v2.1": StrategyConfigV2(
+        strategy_id="S5_KXHIGH_POSTPEAK_95_98_v2.1",
+        version="v2.1",
         name="KXHIGH Post-Peak 95-98c (No 99c)",
         family="KXHIGH",
         order_type="maker",
@@ -173,11 +194,15 @@ FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
         min_weather_confirm_prob=0.95,
         reject_below_confirm_prob=0.85,
         require_asos_precip_lockin=False,
-        description="$0-fee post-peak KXHIGH maker 95-98c (99c banned, queue<=1500), hrs<=6h & 1snTTT/diurnal confirm>=95%.",
+        max_edge_cents=None,
+        max_positions_per_region=None,
+        require_live_obs=True,
+        same_day_only=True,
+        description="$0-fee post-peak KXHIGH maker 95-98c (99c banned, queue<=1500, live ASOS required), hrs<=6h & 1snTTT/diurnal confirm>=95%.",
     ),
-    "S6_KXLOW_POSTLOW_95_98_v2.0": StrategyConfigV2(
-        strategy_id="S6_KXLOW_POSTLOW_95_98_v2.0",
-        version="v2.0",
+    "S6_KXLOW_POSTLOW_95_98_v2.1": StrategyConfigV2(
+        strategy_id="S6_KXLOW_POSTLOW_95_98_v2.1",
+        version="v2.1",
         name="KXLOW Post-Low 95-98c (No 99c)",
         family="KXLOW",
         order_type="maker",
@@ -200,11 +225,15 @@ FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
         min_weather_confirm_prob=0.95,
         reject_below_confirm_prob=0.85,
         require_asos_precip_lockin=False,
-        description="$0-fee post-low KXLOW maker 95-98c (99c banned, queue<=1500), hrs<=6h & 2snTTT/diurnal confirm>=95%.",
+        max_edge_cents=None,
+        max_positions_per_region=None,
+        require_live_obs=True,
+        same_day_only=True,
+        description="$0-fee post-low KXLOW maker 95-98c (99c banned, queue<=1500, live ASOS required), hrs<=6h & 2snTTT/diurnal confirm>=95%.",
     ),
-    "S7_KXTEMP_AFT_EVE_NO_85_98_v2.0": StrategyConfigV2(
-        strategy_id="S7_KXTEMP_AFT_EVE_NO_85_98_v2.0",
-        version="v2.0",
+    "S7_KXTEMP_AFT_EVE_NO_85_98_v2.1": StrategyConfigV2(
+        strategy_id="S7_KXTEMP_AFT_EVE_NO_85_98_v2.1",
+        version="v2.1",
         name="KXTEMP Aft/Eve NO 85-98c (12-23h)",
         family="KXTEMP",
         order_type="maker",
@@ -227,11 +256,15 @@ FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
         min_weather_confirm_prob=None,
         reject_below_confirm_prob=None,
         require_asos_precip_lockin=False,
-        description="$0-fee KXTEMP NO 85-98c strictly 12:00-23:00 local station time (morning warmups 00-11h hard-banned), >=2.0F margin or falling 1h slope, $25 hard cap.",
+        max_edge_cents=None,
+        max_positions_per_region=None,
+        require_live_obs=True,
+        same_day_only=False,
+        description="$0-fee KXTEMP NO 85-98c strictly 12:00-23:00 local station time (morning warmups 00-11h hard-banned), live ASOS required, >=2.0F margin or falling 1h slope, $25 hard cap.",
     ),
-    "S8_KXRAIN_ASOS_LOCKIN_v2.0": StrategyConfigV2(
-        strategy_id="S8_KXRAIN_ASOS_LOCKIN_v2.0",
-        version="v2.0",
+    "S8_KXRAIN_ASOS_LOCKIN_v2.1": StrategyConfigV2(
+        strategy_id="S8_KXRAIN_ASOS_LOCKIN_v2.1",
+        version="v2.1",
         name="KXRAIN ASOS Lock-In (42 Cities)",
         family="KXRAIN",
         order_type="taker",
@@ -250,44 +283,23 @@ FROZEN_STRATEGIES_V2: Dict[str, StrategyConfigV2] = {
         max_queue_ahead=None,
         per_position_cap_usd=50.0,
         per_event_cap_usd=None,
-        per_region_cap_usd=150.0,
+        per_region_cap_usd=100.0,
         min_weather_confirm_prob=0.99,
         reject_below_confirm_prob=None,
         require_asos_precip_lockin=True,
-        description="Intraday taker sweep buying YES <=94c on all 42 KXRAIN cities immediately after live ASOS prints measurable liquid precip (>=0.01in) in LST day.",
+        max_edge_cents=None,
+        max_positions_per_region=None,
+        require_live_obs=True,
+        same_day_only=True,
+        description="Intraday taker sweep buying YES <=94c on all 42 KXRAIN cities immediately after live ASOS prints measurable liquid precip (>=0.01in) in target LST day.",
     ),
-    "S9_KXLOW_MID_NO_30_74_v2.0": StrategyConfigV2(
-        strategy_id="S9_KXLOW_MID_NO_30_74_v2.0",
-        version="v2.0",
-        name="KXLOW Mid-Range NO 30-74c (NEW)",
-        family="KXLOW",
-        order_type="maker",
-        allowed_sides=("no",),
-        price_min=0.30,
-        price_max=0.74,
-        min_hrs_to_close=0.25,
-        max_hrs_to_close=36.0,
-        min_edge_cents=3.0,
-        min_qty=5,
-        stale_jump_cancel_cents=3.0,
-        weekday_only=False,
-        min_local_hour=None,
-        max_local_hour=None,
-        min_temp_margin_f=None,
-        max_queue_ahead=1500,
-        per_position_cap_usd=25.0,
-        per_event_cap_usd=50.0,
-        per_region_cap_usd=None,
-        min_weather_confirm_prob=None,
-        reject_below_confirm_prob=None,
-        require_asos_precip_lockin=False,
-        description="$0-fee KXLOW mid-range maker NO 30-74c harvesting wide spread & retail YES overpricing ($25/bracket, $50/event cap, >=3c edge, queue<=1500).",
-    ),
+    # S9_KXLOW_MID_NO_30_74 DISABLED in v2.1 (Dec 28, 2026):
+    # Removed from active strategies; existing open Dec 28 v2.0 positions settle normally.
 }
 
 
 # ==============================================================================
-# PARALLEL FROZEN v2.0 PAPER ACCOUNT DEFINITIONS
+# PARALLEL FROZEN v2.1 PAPER ACCOUNT DEFINITIONS
 # ==============================================================================
 
 @dataclass(frozen=True)
@@ -308,7 +320,7 @@ class AccountConfigV2:
 PAPER_ACCOUNTS_V2: Dict[str, AccountConfigV2] = {
     "acct_v2_1000": AccountConfigV2(
         account_id="acct_v2_1000",
-        label="v2.0 $1,000",
+        label="v2.1 $1,000",
         starting_equity=1000.0,
         sizing_mode="v2_capped",
         max_equity_pct_per_trade=0.03,
@@ -321,7 +333,7 @@ PAPER_ACCOUNTS_V2: Dict[str, AccountConfigV2] = {
     ),
     "acct_v2_2500": AccountConfigV2(
         account_id="acct_v2_2500",
-        label="v2.0 $2,500",
+        label="v2.1 $2,500",
         starting_equity=2500.0,
         sizing_mode="v2_capped",
         max_equity_pct_per_trade=0.03,

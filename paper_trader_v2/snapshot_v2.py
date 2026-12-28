@@ -110,7 +110,7 @@ def build_v2_snapshot(db_path: str = V2_DB) -> dict:
 
         now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
         return {
-            "version": "v2.0",
+            "version": "v2.1",
             "overview": overview,
             "decisions": decisions,
             "health": health,
