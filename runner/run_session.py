@@ -306,7 +306,7 @@ def main() -> int:
     entries = {}
     for spec in DAEMONS:
         entries[spec["name"]] = start_daemon(spec)
-        time.sleep(2)
+        time.sleep(6)
 
     session_start = time.monotonic()
     session_end = session_start + args.duration_minutes * 60.0

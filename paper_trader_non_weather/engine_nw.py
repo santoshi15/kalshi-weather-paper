@@ -288,11 +288,12 @@ YT_ALIASES = {
 
 def _launch_yt_browser(p):
     exe = oracle_yt_views.CHROME_PATH if os.path.exists(oracle_yt_views.CHROME_PATH) else None
+    has_display = bool(os.environ.get("DISPLAY"))
     launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
-    if exe:
+    if exe and not has_display:
         launch_args.insert(0, "--headless=new")
     b = p.chromium.launch(
-        headless=(not bool(exe)),
+        headless=(not bool(exe) and not has_display),
         executable_path=exe,
         args=launch_args,
     )

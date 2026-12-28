@@ -60,7 +60,11 @@ jobs:
           KALSHI_ROOT: /workspace/kalshi-weather
           PYTHONUNBUFFERED: "1"
         run: |
-          python3 runner/run_session.py --duration-minutes 320
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a --server-args="-screen 0 1280x800x24" python3 runner/run_session.py --duration-minutes 320
+          else
+            python3 runner/run_session.py --duration-minutes 320
+          fi
 
       - name: Trigger next rolling session (best-effort; 5h cron + 15m watchdog also cover handoff)
         if: always()
