@@ -82,10 +82,10 @@ class Http:
         self.n_429 = 0
         self.n_err = 0
         self.last_ts = 0.0
-        self.base_min_gap = float(os.environ.get("NW_KALSHI_MIN_GAP_S", "0.30"))
+        self.base_min_gap = float(os.environ.get("NW_KALSHI_MIN_GAP_S", "0.50"))
         self.min_gap = self.base_min_gap
 
-    def get_json(self, url: str, tries: int = 5) -> Optional[Any]:
+    def get_json(self, url: str, tries: int = 7) -> Optional[Any]:
         for i in range(tries):
             gap = time.time() - self.last_ts
             if gap < self.min_gap:
@@ -293,11 +293,24 @@ def _launch_yt_browser(p):
         executable_path=exe,
         args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
     )
-    ctx = b.new_context(
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        locale="en-US",
-        viewport={"width": 1280, "height": 800},
-    )
+    # Match native Chrome version/platform (just strip HeadlessChrome -> Chrome) so reCAPTCHA v3
+    # does not reject a spoofed Windows/Chrome-131 UA against Linux/Chrome-159 Sec-CH-UA headers.
+    native_ua = None
+    try:
+        tmp_ctx = b.new_context(locale="en-US", viewport={"width": 1280, "height": 800})
+        tmp_pg = tmp_ctx.new_page()
+        native_ua = tmp_pg.evaluate("() => navigator.userAgent").replace("HeadlessChrome/", "Chrome/")
+        tmp_ctx.close()
+    except Exception:
+        native_ua = None
+    ctx_kwargs = {"locale": "en-US", "viewport": {"width": 1280, "height": 800}}
+    if native_ua:
+        ctx_kwargs["user_agent"] = native_ua
+    ctx = b.new_context(**ctx_kwargs)
+    try:
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+    except Exception:
+        pass
     # Pre-seed YouTube consent cookie so datacenter IPs do not stall on consent.youtube.com
     try:
         ctx.add_cookies([
@@ -465,7 +478,7 @@ def fetch_yt_daily(names: List[str], mids: Dict[str, str], pg: Any = None) -> Di
             return {"mid": mid, "error": "browse_429"}
         if any(st >= 400 for st in statuses):
             return {"mid": mid, "error": f"browse_http_{statuses[-1]}"}
-        return {"mid": mid, "error": "no_daily_views"}
+        return {"mid": mid, "error": f"no_daily_views(st={statuses})"}
 
     def _run_batch(ctx_obj):
         for idx, name in enumerate(names):
