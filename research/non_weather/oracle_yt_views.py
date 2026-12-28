@@ -36,6 +36,7 @@ KNOWN_MIDS = {
     "blackpink": "/g/11byzf3gtr",
     "coldplay": "/m/01p3s",
     "ed sheeran": "/m/0g9x598",
+    "tate mcrae": "/g/11cs4tyyr8",  # verified 2026-12-27 on charts.youtube.com (28 daily views)
 }
 
 def kget(path, params=None):

@@ -526,6 +526,91 @@ def fetch_yt_daily(names: List[str], mids: Dict[str, str], pg: Any = None) -> Di
     return results
 
 
+YT_LIVE_BLOB = "yt_oracle_live.json"
+_yt_live_last_check = 0.0
+YT_LIVE_CHECK_S = 60
+
+
+def merge_yt_oracle_live(cache: Dict[str, Any], errors: List[str]) -> int:
+    """Merge fresher per-artist YouTube daily views published by the box-side read-only
+    ops/yt_oracle_pusher.py into Neon blob `yt_oracle_live.json`.
+
+    GitHub Actions runners (Azure IPs) load charts.youtube.com artist pages but the
+    reCAPTCHA-Enterprise-gated youtubei/v1/browse request never fires (st=[]), so GHA cannot
+    refresh the YT oracle itself. The blob is read-only here; engine_nw never writes it.
+    Returns number of artist entries merged. Never logs secrets."""
+    global _yt_live_last_check
+    now = time.time()
+    if now - _yt_live_last_check < YT_LIVE_CHECK_S:
+        return 0
+    _yt_live_last_check = now
+    url = os.environ.get("NEON_WRITE_URL", "").strip()
+    if not url:
+        f = "/workspace/kalshi-weather/paper_trader/.neon_write_url"
+        try:
+            if os.path.isfile(f):
+                with open(f) as fh:
+                    url = fh.read().strip()
+        except Exception:
+            url = ""
+    if not url:
+        return 0
+    try:
+        import gzip
+        import psycopg2
+        conn = psycopg2.connect(url, connect_timeout=15, application_name="engine_nw_yt_live_read")
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SELECT payload FROM paper_state_blobs WHERE name=%s", (YT_LIVE_BLOB,))
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return 0
+        raw = bytes(row[0])
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:
+            pass
+        live = json.loads(raw)
+    except Exception as e:
+        errors.append(f"yt_oracle_live read: {type(e).__name__}")
+        return 0
+    merged = 0
+    yt_cache = cache.setdefault("yt", {})
+    for a, rec in (live.get("yt") or {}).items():
+        try:
+            dv = rec.get("daily_views") or {}
+            fts = float(rec.get("fetched_ts", 0) or 0)
+        except Exception:
+            continue
+        if not dv or fts <= 0:
+            continue
+        cur_ts = float((yt_cache.get(a) or {}).get("fetched_ts", 0) or 0)
+        if fts > cur_ts:
+            yt_cache[a] = {"mid": rec.get("mid"), "daily_views": dv, "fetched_ts": fts}
+            merged += 1
+    live_mids = live.get("yt_mids") or {}
+    if live_mids:
+        m = cache.setdefault("yt_mids", {})
+        for k, v in live_mids.items():
+            m.setdefault(k.lower(), v)
+    if merged:
+        cache["yt_live_merged_ts"] = now
+        cache["yt_live_generated_utc"] = live.get("generated_utc")
+    return merged
+
+
+def _yt_browser_allowed() -> bool:
+    """On GitHub Actions the charts.youtube.com browse XHR never fires; skip the browser unless overridden."""
+    if os.environ.get("NW_YT_BROWSER", "").strip() == "1":
+        return True
+    if os.environ.get("NW_YT_BROWSER", "").strip() == "0":
+        return False
+    return os.environ.get("GITHUB_ACTIONS", "").lower() != "true"
+
+
 def refresh_yt(cache: Dict[str, Any], markets: List[Dict[str, Any]], now: float, errors: List[str]) -> None:
     """Incrementally refresh up to YT_BATCH_SIZE stalest artists per cycle using one shared
     headless Chrome instance, persisting oracle_cache_nw.json after every batch so cycles stay
@@ -538,6 +623,15 @@ def refresh_yt(cache: Dict[str, Any], markets: List[Dict[str, Any]], now: float,
                 artists.add(a)
     if not artists:
         cache["yt_last"] = now
+        return
+
+    merge_yt_oracle_live(cache, errors)
+    if not _yt_browser_allowed():
+        # Rely on the merged box-side oracle; do not burn ~60s/cycle on a browser that gets st=[].
+        stale = [a for a in sorted(artists)
+                 if now - float(((cache.get("yt") or {}).get(a) or {}).get("fetched_ts", 0) or 0) > YT_STALE_S]
+        if stale:
+            errors.append(f"yt_oracle_live stale_or_missing: {','.join(stale)}")
         return
 
     yt_cache = cache.setdefault("yt", {})
