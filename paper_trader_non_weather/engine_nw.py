@@ -288,10 +288,13 @@ YT_ALIASES = {
 
 def _launch_yt_browser(p):
     exe = oracle_yt_views.CHROME_PATH if os.path.exists(oracle_yt_views.CHROME_PATH) else None
+    launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
+    if exe:
+        launch_args.insert(0, "--headless=new")
     b = p.chromium.launch(
-        headless=True,
+        headless=(not bool(exe)),
         executable_path=exe,
-        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+        args=launch_args,
     )
     # Match native Chrome version/platform (just strip HeadlessChrome -> Chrome) so reCAPTCHA v3
     # does not reject a spoofed Windows/Chrome-131 UA against Linux/Chrome-159 Sec-CH-UA headers.
@@ -451,18 +454,34 @@ def fetch_yt_daily(names: List[str], mids: Dict[str, str], pg: Any = None) -> Di
                         pass
 
         page.on("response", on_art)
+        last_url = ""
+        last_title = ""
         try:
-            page.goto(
-                f"https://charts.youtube.com/artist/{urllib.parse.quote(mid, safe='')}",
-                wait_until="domcontentloaded",
-                timeout=18000,
-            )
+            target_url = f"https://charts.youtube.com/artist/{urllib.parse.quote(mid, safe='')}"
+            page.goto(target_url, wait_until="domcontentloaded", timeout=18000)
+            if "consent." in (page.url or ""):
+                for sel in ('button[aria-label*="Accept"]', 'button:has-text("Accept all")', 'button:has-text("Reject all")'):
+                    try:
+                        btn = page.locator(sel).first
+                        if btn.is_visible(timeout=1500):
+                            btn.click(timeout=2000)
+                            page.wait_for_timeout(2000)
+                            break
+                    except Exception:
+                        pass
+                if "charts.youtube.com/artist/" not in (page.url or ""):
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=18000)
             for _ in range(15):
                 page.wait_for_timeout(1000)
                 if daily or any(st >= 400 for st in statuses):
                     break
             if daily:
                 page.wait_for_timeout(400)
+            last_url = (page.url or "")[:65]
+            try:
+                last_title = (page.title() or "")[:30]
+            except Exception:
+                last_title = ""
         except Exception as e:
             return {"mid": mid, "error": f"nav_{type(e).__name__}"}
         finally:
@@ -478,7 +497,7 @@ def fetch_yt_daily(names: List[str], mids: Dict[str, str], pg: Any = None) -> Di
             return {"mid": mid, "error": "browse_429"}
         if any(st >= 400 for st in statuses):
             return {"mid": mid, "error": f"browse_http_{statuses[-1]}"}
-        return {"mid": mid, "error": f"no_daily_views(st={statuses})"}
+        return {"mid": mid, "error": f"no_daily_views(st={statuses},url={last_url},t={last_title})"}
 
     def _run_batch(ctx_obj):
         for idx, name in enumerate(names):
