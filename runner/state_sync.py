@@ -138,7 +138,7 @@ def gzip_deterministic(raw: bytes, level: int = 6) -> bytes:
     return buf.getvalue()
 
 
-def cmd_push(force: bool = False) -> int:
+def cmd_push(force: bool = False, only: str | None = None) -> int:
     conn = connect_pg()
     try:
         with conn.cursor() as cur:
@@ -148,6 +148,8 @@ def cmd_push(force: bool = False) -> int:
         uploaded = 0
         skipped = 0
         for name, rel_path, kind in BLOBS:
+            if only is not None and name != only:
+                continue
             full_path = os.path.join(ROOT, rel_path)
             if not os.path.isfile(full_path):
                 log(f"push skip (missing): {name} ({rel_path})")
@@ -259,13 +261,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Sync Kalshi Paper SQLite DBs & caches with Neon Postgres")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_push = sub.add_parser("push")
+    p_push.add_argument("--only", choices=[name for name, _, _ in BLOBS], help="push only this blob")
     p_push.add_argument("--force", action="store_true", help="upload even if sha256 unchanged")
     sub.add_parser("pull")
     sub.add_parser("status")
     args = ap.parse_args()
     try:
         if args.cmd == "push":
-            return cmd_push(force=args.force)
+            return cmd_push(force=args.force, only=args.only)
         if args.cmd == "pull":
             return cmd_pull()
         if args.cmd == "status":

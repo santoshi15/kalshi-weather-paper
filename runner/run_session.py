@@ -13,11 +13,11 @@ Rolling 24/7 GitHub Actions session orchestrator for Kalshi Paper trading stack.
      - paper_trader/neon_sync.py --once
      - runner/state_sync.py push
      - pages-mirror/publish.py --once
-     - ops/event_emitter.py
+     - ops/event_emitter.py followed by a push of just event_emitter_state.json
 5. Monitors children every 30s and restarts crashed or stalled (>12m) children.
 6. After --duration-minutes (default 320 = 5h 20m) or SIGTERM:
      - Gracefully stops all children (SIGTERM + up to 15s wait)
-     - Runs final neon_sync + state_sync push + publish + event_emitter
+     - Runs final neon_sync + state_sync push + publish + event_emitter + emitter state push
      - Exits 0 so the next rolling GitHub Actions session takes over seamlessly.
 
 Strictly paper-trading only. Never prints or logs secrets.
@@ -274,6 +274,8 @@ def run_sync_cycle(force_state: bool = False) -> None:
     run_step("state_sync_push", push_cmd, timeout=90)
     run_step("publish", [PY, os.path.join(ROOT, "pages-mirror/publish.py"), "--once"], timeout=120)
     run_step("event_emitter", [PY, os.path.join(ROOT, "ops/event_emitter.py")], timeout=60)
+    run_step("event_state_push", [PY, os.path.join(ROOT, "runner/state_sync.py"), "push",
+                                  "--only", "event_emitter_state.json"], timeout=90)
 
 
 def main() -> int:

@@ -4,18 +4,22 @@
 Reads the Weather v2.0 and RT/YouTube paper DBs READ-ONLY and POSTs notable events to the
 "Kalshi Paper Event Wake" webhook. Runs from ops/watchdog.sh every ~60s. Paper only.
 
-Events (accounts acct_v2_2500 + acct_nw_2500 only):
+Routine triggers (accounts acct_v2_2500 + acct_nw_2500 only):
   notable_loss    any newly settled position with realized PnL <= -15.00
   notable_win     any newly settled position with realized PnL >= +25.00
-  drawdown_alert  today's (America/Chicago) combined realized PnL <= -40.00, once per CT day
   trade_settled   first-ever RT/YouTube settlement, or every 10 newly settled positions combined
+
+Routine triggers accumulate by position in event_state.json. After six hours the next
+run posts one trade_review_batch with full totals and up to 50 largest absolute PnLs.
+Failed batches stay buffered. Immediate drawdown_alert (combined daily PnL <= -40
+once per Chicago day) and daemon_stalled alerts and their retries go first.
 
 First run (no ops/event_state.json) records every already-settled position as baseline and
 sends nothing. --dry-run never POSTs and never writes state.
 The webhook secret is read only from env ROUTINE_WEBHOOK_SECRET_D32F631CFC18 and never printed.
 """
 import argparse, fcntl, json, os, sqlite3, sys, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 ROOT = "/workspace/kalshi-weather"
@@ -31,6 +35,9 @@ LOSS_TH = -15.0
 WIN_TH = 25.0
 DD_TH = -40.0
 MILESTONE = 10
+BATCH_WAIT = timedelta(hours=6)
+BATCH_LIMIT = 50
+ROUTINE = {"notable_loss": "loss", "notable_win": "win", "trade_settled": "milestone"}
 
 
 def log(msg):
@@ -89,7 +96,59 @@ def ct_date(s):
 
 
 def brief(t):
-    return {k: t[k] for k in ("sleeve", "account", "strategy_id", "ticker", "side", "qty", "pnl", "settled_utc")}
+    return {k: t[k] for k in ("key", "sleeve", "account", "strategy_id", "ticker", "side", "qty", "pnl", "settled_utc")}
+
+
+def legacy_key(trade, by_key):
+    identity = ("account", "ticker", "settled_utc")
+    for key, current in by_key.items():
+        if all(current[field] == trade.get(field) for field in identity):
+            return key
+    return "legacy:" + json.dumps([trade.get(field) for field in identity])
+
+
+def buffer_routine(buffer, eid, body, by_key, now):
+    prefix, _, suffix = eid.partition(":")
+    event = body.get("event")
+    if prefix not in ("loss", "win", "milestone") and eid != "nw_first" and event not in ROUTINE:
+        return False
+
+    reason = body.get("reason") or ROUTINE.get(event, prefix)
+    if eid == "nw_first":
+        reason = "first_rt_youtube_settlement"
+    elif prefix == "milestone":
+        reason = eid  # distinguish successive milestones within a single window
+    key_hint = suffix if prefix in ("loss", "win") and suffix.startswith(("v2:", "nw:")) else None
+    trades = [body["trade"]] if body.get("trade") else body.get("trades", [])
+    if not trades and key_hint in by_key:
+        trades = [brief(by_key[key_hint])]
+
+    if not trades:
+        return True
+    checked = parse_ts(body.get("checked_utc")) or now
+    start = parse_ts(buffer.get("window_start_utc")) or now
+    buffer["window_start_utc"] = min(start, checked).astimezone(timezone.utc).isoformat()
+    for trade in trades:
+        key = trade.get("key") or key_hint or legacy_key(trade, by_key)
+        entry = buffer.setdefault("trades", {}).setdefault(key, {**trade, "key": key, "reasons": []})
+        for reasons in (entry["reasons"], buffer.setdefault("reasons", [])):
+            if reason not in reasons:
+                reasons.append(reason)
+    return True
+
+
+def flush_batch(buffer, now, total, base, dry):
+    trades = list(buffer.get("trades", {}).values())
+    if not trades or now - parse_ts(buffer["window_start_utc"]) < BATCH_WAIT:
+        return
+    trades.sort(key=lambda t: (-abs(t["pnl"]), t["key"]))
+    body = {**base, "event": "trade_review_batch",
+            "window_start_utc": buffer["window_start_utc"], "window_end_utc": now.isoformat(),
+            "reasons": buffer["reasons"], "trades": trades[:BATCH_LIMIT],
+            "count": len(trades), "net_pnl": round(sum(t["pnl"] for t in trades), 4),
+            "new_settled_total": total}
+    if post(body, dry):
+        buffer.clear()
 
 
 def save_state(st):
@@ -126,7 +185,11 @@ def main():
     a = ap.parse_args()
     dry = a.dry_run
 
-    lf = open(LOCK, "w")
+    with open(LOCK, "w") as lf:
+        return run_locked(lf, dry)
+
+
+def run_locked(lf, dry):
     try:
         fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -220,9 +283,16 @@ def main():
         log(f"WARN: stall log check failed: {type(e).__name__}")
 
     # retry previously failed posts
-    retry_ids = sorted(pending)
     stored = st.get("pending_bodies", {})
-    todo = [(eid, stored[eid]) for eid in retry_ids if eid in stored] + events
+    buffer = st.setdefault("batch_buffer", {})
+    todo = []
+    for eid in sorted(pending | stored.keys()):
+        body = stored.get(eid, {})
+        if not buffer_routine(buffer, eid, body, by_key, now) and eid in pending and body:
+            todo.append((eid, body))
+    for eid, body in events:
+        if not buffer_routine(buffer, eid, body, by_key, now):
+            todo.append((eid, body))
 
     sent, failed = [], {}
     for eid, body in todo:
@@ -231,12 +301,14 @@ def main():
         else:
             failed[eid] = body
 
+    flush_batch(buffer, now, total_after, base, dry)
+
     if dry:
         log(f"DRY-RUN: settled_total={len(settled)} new={len(new)} events={len(todo)} today_ct={today} today_pnl={today_pnl}; state unchanged")
         return 0
 
     # advance bookkeeping for newly observed settlements regardless of POST result;
-    # failed POSTs are kept in pending and retried next run.
+    # failed immediate POSTs are kept in pending and retried next run.
     seen.update(t["key"] for t in new)
     st["seen"] = sorted(seen)
     st["new_settled_total"] = total_after
