@@ -5,9 +5,8 @@ name: stale-watchdog
 # 2. Fetches v1, v2, and RT/YouTube live snapshots from GitHub Pages.
 # 3. Fires the "Kalshi Paper Event Wake" webhook ONLY if any snapshot is stale > 25 min
 #    (meaning GitHub Actions itself failed to self-heal).
-# 4. Checks the YouTube oracle end-to-end (box yt_oracle_pusher -> Neon yt_oracle_live.json ->
-#    engine_nw -> snapshot_nw.json oracles.yt): if the newest fetched_utc is > 90 min old
-#    (or oracles.yt is empty), fires the same webhook with event yt_oracle_stale.
+# 4. Logs YouTube oracle freshness (180 min limit). The Cloudflare Worker is
+#    the primary YT watcher and handles yt_oracle_stale wakes.
 
 on:
   schedule:
@@ -43,7 +42,7 @@ jobs:
           KALSHI_WAKE_WEBHOOK_SECRET: ${{ secrets.KALSHI_WAKE_WEBHOOK_SECRET }}
           WAKE_URL: https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7
           STALE_MIN: "25"
-          YT_STALE_MIN: "90"
+          YT_STALE_MIN: "180"
         run: |
           python3 - <<'PY'
           import json, os, sys, time, urllib.request
@@ -119,7 +118,7 @@ jobs:
                   rc = 1
 
           # --- YouTube oracle freshness (box pusher -> Neon -> engine_nw -> snapshot_nw.json) ---
-          YT_STALE = float(os.environ.get("YT_STALE_MIN", "90"))
+          YT_STALE = float(os.environ.get("YT_STALE_MIN", "180"))
           yt_age, yt_oldest_age, yt_fresh, yt_n, yt_reason = None, None, None, 0, None
           nw_data = None
           try:
@@ -158,16 +157,6 @@ jobs:
               # snapshot_nw itself unreachable and already reported via stale_snapshot; don't double-wake.
               print("YT: snapshot_nw unavailable; covered by stale_snapshot wake")
           else:
-              if not post_wake({
-                  "event": "yt_oracle_stale",
-                  "age_minutes": yt_age,
-                  "freshest_utc": yt_fresh,
-                  "oldest_age_minutes": yt_oldest_age,
-                  "artists": yt_n,
-                  "reason": yt_reason,
-                  "checked_utc": now.isoformat(),
-                  "source": "stale-watchdog",
-              }):
-                  rc = 1
+              print("YT: oracle stale; Cloudflare Worker handles alerts")
           sys.exit(rc)
           PY
