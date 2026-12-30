@@ -18,18 +18,22 @@ KW-29 UNCAPPED account (acct_v2_2500_uncapped, sizing_mode="v2_uncapped"):
 - Same signals, gates and cancels as the capped accounts; all portfolio caps and the daily
   drawdown halt are bypassed (see _compute_order_qty_uncapped for the exact sizing rule).
 - Fills use the identical base-class FIFO queue/trade-tape logic (process_fifo_trades).
-- Per-order "unlimited-cash liquidity capacity" is shadow-tracked in the additive table
-  uncapped_liquidity (see _process_shadow_liquidity). Capacity IGNORES OUR OWN MARKET IMPACT:
-  a much larger real order would itself change the book/queue and other traders' behaviour.
+- Per-SIGNAL "unlimited-cash liquidity capacity" is tracked in uncapped_trackers for every valid
+  signal, funded (a real uncapped order was placed and linked) or unfunded (no cash, ticker already
+  active, ...), and settled hypothetically (see the KW-29b section). The KW-29 table
+  uncapped_liquidity is migrated into it once and no longer written. Capacity and hypothetical P&L
+  IGNORE OUR OWN MARKET IMPACT and never touch account cash/orders/fills/positions/equity.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
+import logging
 import math
 import os
 import sys
 import uuid
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 sys.path.insert(0, "/workspace/kalshi-weather")
 from paper_trader.paper_broker import (
@@ -49,6 +53,8 @@ from paper_trader_v2.strategies_v2_frozen import (
     kalshi_maker_fee,
     kalshi_taker_fee,
 )
+
+log = logging.getLogger("paper_trader_v2")
 
 
 UNCAPPED_LIQUIDITY_SCHEMA = """
@@ -75,6 +81,114 @@ CREATE TABLE IF NOT EXISTS uncapped_liquidity (
 );
 CREATE INDEX IF NOT EXISTS idx_uncapped_liq_ticker_active ON uncapped_liquidity(ticker, shadow_active);
 """
+
+# KW-29b: one row per uncapped SIGNAL (funded or not). Supersedes uncapped_liquidity (legacy rows are
+# copied in once by _migrate_legacy_uncapped_liquidity; the legacy table is kept read-only for rollback).
+# HYPOTHETICAL ONLY: nothing in these tables ever writes accounts/orders/fills/positions/equity_curve.
+UNCAPPED_TRACKER_COLUMNS: List[Tuple[str, str]] = [
+    ("tracker_id", "TEXT PRIMARY KEY"),
+    ("account_id", "TEXT NOT NULL"),
+    ("strategy_id", "TEXT NOT NULL"),
+    ("ticker", "TEXT NOT NULL"),
+    ("event_ticker", "TEXT"),
+    ("family", "TEXT"),
+    ("station_code", "TEXT"),
+    ("side", "TEXT NOT NULL"),
+    ("order_type", "TEXT NOT NULL"),
+    ("limit_price", "REAL NOT NULL"),            # maker limit / taker max price (dedup price)
+    ("signal_price", "REAL"),                    # evaluated best bid (maker) / best ask (taker)
+    ("dedup_key", "TEXT NOT NULL"),              # ticker|side|strategy|price
+    ("fair_prob", "REAL"),
+    ("close_time_utc", "TEXT"),
+    ("funded", "INTEGER NOT NULL DEFAULT 0"),
+    ("real_order_id", "TEXT"),
+    ("real_qty_ordered", "INTEGER NOT NULL DEFAULT 0"),
+    ("funded_utc", "TEXT"),
+    ("unfunded_reason", "TEXT"),
+    ("unfunded_reason_utc", "TEXT"),
+    ("signal_count", "INTEGER NOT NULL DEFAULT 1"),
+    ("last_signal_utc", "TEXT"),
+    ("queue_ahead_init", "REAL NOT NULL DEFAULT 0.0"),
+    ("displayed_depth_at_placement", "REAL NOT NULL DEFAULT 0.0"),
+    ("shadow_queue_ahead_rem", "REAL NOT NULL DEFAULT 0.0"),
+    ("shadow_last_trade_ts", "REAL NOT NULL DEFAULT 0.0"),
+    ("capacity_qty", "INTEGER NOT NULL DEFAULT 0"),
+    ("capacity_notional", "REAL NOT NULL DEFAULT 0.0"),
+    ("capacity_fee", "REAL NOT NULL DEFAULT 0.0"),
+    ("shadow_active", "INTEGER NOT NULL DEFAULT 1"),
+    ("shadow_end_reason", "TEXT"),
+    ("shadow_end_utc", "TEXT"),
+    ("settlement_result", "TEXT"),
+    ("settled_utc", "TEXT"),
+    ("hypo_payout", "REAL"),
+    ("hypo_fees", "REAL"),
+    ("hypo_net_pnl", "REAL"),
+    ("settle_checks", "INTEGER NOT NULL DEFAULT 0"),
+    ("settle_last_checked_utc", "TEXT"),
+    ("maint_skip_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("maint_fail_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("source", "TEXT NOT NULL DEFAULT 'signal'"),
+    ("created_utc", "TEXT NOT NULL"),
+    ("updated_utc", "TEXT NOT NULL"),
+]
+
+UNCAPPED_TRACKER_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS uncapped_trackers (\n    "
+    + ",\n    ".join(f"{c} {t}" for c, t in UNCAPPED_TRACKER_COLUMNS)
+    + "\n);\n"
+    + """
+CREATE TABLE IF NOT EXISTS uncapped_maint_state (
+    ticker TEXT PRIMARY KEY,
+    last_polled_utc TEXT,
+    last_ok_utc TEXT,
+    polls INTEGER NOT NULL DEFAULT 0,
+    fails INTEGER NOT NULL DEFAULT 0,
+    skipped_cycles INTEGER NOT NULL DEFAULT 0,
+    updated_utc TEXT
+);
+CREATE TABLE IF NOT EXISTS uncapped_tracker_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_utc TEXT NOT NULL
+);
+"""
+)
+
+UNCAPPED_TRACKER_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_unc_trk_ticker_active ON uncapped_trackers(ticker, shadow_active);
+CREATE INDEX IF NOT EXISTS idx_unc_trk_dedup ON uncapped_trackers(dedup_key, settlement_result);
+CREATE INDEX IF NOT EXISTS idx_unc_trk_real_order ON uncapped_trackers(real_order_id);
+CREATE INDEX IF NOT EXISTS idx_unc_trk_unsettled ON uncapped_trackers(settlement_result, ticker);
+"""
+
+MAINT_META_KEY = "maint_latest"
+MAINT_CUM_KEY = "maint_cumulative"
+SETTLE_META_KEY = "settle_latest"
+
+
+def tracker_dedup_key(ticker: str, side: str, strategy_id: str, price: float) -> str:
+    return f"{ticker}|{side}|{strategy_id}|{round(float(price), 4):.4f}"
+
+
+def norm_utc_iso(ts: Optional[str]) -> Optional[str]:
+    """Normalize an ISO timestamp ('...Z' or offset) to utc_now_iso()'s format; None if unparseable."""
+    if not ts:
+        return None
+    try:
+        d = dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.astimezone(dt.timezone.utc).isoformat()
+
+
+def hypothetical_settlement(side: str, result: str, cap_qty: int, cap_notional: float, cap_fee: float
+                            ) -> Tuple[float, float, float]:
+    """(payout, fees, net) for an unlimited-cash tracker: winning side pays $1/contract, losing $0."""
+    payout = float(cap_qty) if side == result else 0.0
+    fees = round(float(cap_fee or 0.0), 6)
+    return round(payout, 6), fees, round(payout - float(cap_notional or 0.0) - fees, 6)
 
 
 def fifo_fill_for_print(
@@ -129,7 +243,77 @@ class PaperBrokerV2(PaperBroker):
         super()._init_schema()
         # KW-29: purely additive (CREATE ... IF NOT EXISTS); safe on the existing Neon-restored DB.
         self.conn.executescript(UNCAPPED_LIQUIDITY_SCHEMA)
+        # KW-29b: per-signal trackers. Additive + idempotent: CREATE IF NOT EXISTS, then ADD any
+        # column missing from an older copy of the table, then copy legacy rows once (INSERT OR IGNORE).
+        self.conn.executescript(UNCAPPED_TRACKER_SCHEMA)
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(uncapped_trackers)")}
+        for col, decl in UNCAPPED_TRACKER_COLUMNS:
+            if col not in have:
+                d = decl.replace("PRIMARY KEY", "").replace("NOT NULL", "")
+                if col in ("created_utc", "updated_utc", "dedup_key"):
+                    d = "TEXT"  # cannot ADD a NOT NULL column without default
+                self.conn.execute(f"ALTER TABLE uncapped_trackers ADD COLUMN {col} {d}")
+        self.conn.executescript(UNCAPPED_TRACKER_INDEXES)
+        self._migrate_legacy_uncapped_liquidity()
         self.conn.commit()
+
+    def _migrate_legacy_uncapped_liquidity(self) -> int:
+        """Copy KW-29 uncapped_liquidity rows (one per REAL uncapped order) into uncapped_trackers as
+        funded trackers keyed tracker_id = 'TRK-L-<order_id>'. Idempotent (INSERT OR IGNORE). Live
+        shadows keep their queue/tape cursor and continue. Rows whose shadow already ended with
+        'MARKET_SETTLED (yes|no)' get the hypothetical settlement derived from that recorded result
+        (no market data is backfilled). The legacy table is never written again."""
+        rows = self.conn.execute(
+            """
+            SELECT ul.*, o.event_ticker AS o_event, o.family AS o_family, o.station_code AS o_station,
+                   o.fair_prob AS o_fair
+            FROM uncapped_liquidity ul LEFT JOIN orders o ON o.order_id = ul.order_id
+            WHERE NOT EXISTS (SELECT 1 FROM uncapped_trackers t WHERE t.tracker_id = 'TRK-L-' || ul.order_id)
+            """
+        ).fetchall()
+        n = 0
+        for r in rows:
+            cap_q = int(r["capacity_qty"] or 0)
+            cap_n = float(r["capacity_notional"] or 0.0)
+            fee = 0.0
+            if r["order_type"] == "taker" and cap_q > 0:
+                fee = kalshi_taker_fee(cap_q, cap_n / cap_q)
+            result = None
+            reason = r["shadow_end_reason"] or ""
+            for res in ("yes", "no"):
+                if reason == f"MARKET_SETTLED ({res})":
+                    result = res
+            payout = fees = net = None
+            if result:
+                payout, fees, net = hypothetical_settlement(r["side"], result, cap_q, cap_n, fee)
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO uncapped_trackers
+                (tracker_id, account_id, strategy_id, ticker, event_ticker, family, station_code, side,
+                 order_type, limit_price, signal_price, dedup_key, fair_prob, close_time_utc, funded,
+                 real_order_id, real_qty_ordered, funded_utc, signal_count, last_signal_utc,
+                 queue_ahead_init, displayed_depth_at_placement, shadow_queue_ahead_rem, shadow_last_trade_ts,
+                 capacity_qty, capacity_notional, capacity_fee, shadow_active, shadow_end_reason, shadow_end_utc,
+                 settlement_result, settled_utc, hypo_payout, hypo_fees, hypo_net_pnl, source,
+                 created_utc, updated_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, 'legacy_uncapped_liquidity', ?, ?)
+                """,
+                (
+                    "TRK-L-" + r["order_id"], r["account_id"], r["strategy_id"], r["ticker"], r["o_event"],
+                    r["o_family"], r["o_station"], r["side"], r["order_type"], float(r["limit_price"]),
+                    float(r["limit_price"]),
+                    tracker_dedup_key(r["ticker"], r["side"], r["strategy_id"], r["limit_price"]),
+                    r["o_fair"], r["order_id"], int(r["qty_ordered"] or 0), r["created_utc"], r["created_utc"],
+                    float(r["queue_ahead_init"] or 0.0), float(r["displayed_depth_at_placement"] or 0.0),
+                    float(r["shadow_queue_ahead_rem"] or 0.0), float(r["shadow_last_trade_ts"] or 0.0),
+                    cap_q, round(cap_n, 6), fee, int(r["shadow_active"] or 0), r["shadow_end_reason"],
+                    r["shadow_end_utc"], result, r["shadow_end_utc"] if result else None, payout, fees, net,
+                    r["created_utc"], utc_now_iso(),
+                ),
+            )
+            n += cur.rowcount or 0
+        return n
 
     def _register_frozen_strategies(self) -> None:
         now = utc_now_iso()
@@ -467,14 +651,26 @@ class PaperBrokerV2(PaperBroker):
         return qty, None
 
     # --------------------------------------------------------------------------
-    # KW-29 UNCAPPED SHADOW LIQUIDITY TRACKING
+    # KW-29b UNCAPPED SIGNAL TRACKERS (unlimited-cash liquidity capacity; HYPOTHETICAL ONLY)
     # --------------------------------------------------------------------------
+    # One tracker per valid signal (ticker/side/strategy/price) for each uncapped account, created by
+    # the engine BEFORE the per-account loop so it exists whether or not the account can fund it.
+    #   maker: dedup while live (shadow_active=1). Same initial queue (book.bid_depth_at_or_above),
+    #          same tape cursor as a real order (latest_tr_ts), same FIFO/trade-through rule
+    #          (fifo_fill_for_print), same cancel predicate (_stale_cancel_reason), disabled strategies.
+    #   taker: dedup until settlement. capacity = displayed ask depth at/below max price, exact taker fee
+    #          (kalshi_taker_fee on the sweep, like place_taker_order). Overlap rule: ask levels at or
+    #          below the highest max price of any UNSETTLED taker tracker on the same ticker/side were
+    #          already counted, so a new taker tracker only counts levels priced above that ceiling.
+    # A real uncapped order LINKS to the matching live tracker (funded=1) instead of adding a row.
+    # Nothing here writes accounts/orders/fills/positions/equity_curve or emits events. Capacity ignores
+    # our own market impact, and independent trackers on one ticker can count the same prints.
 
     def _end_shadow(self, where_sql: str, params: tuple, reason: str) -> int:
         now = utc_now_iso()
         cur = self.conn.execute(
             f"""
-            UPDATE uncapped_liquidity
+            UPDATE uncapped_trackers
             SET shadow_active = 0, shadow_end_reason = ?, shadow_end_utc = ?, updated_utc = ?
             WHERE shadow_active = 1 AND {where_sql}
             """,
@@ -482,28 +678,230 @@ class PaperBrokerV2(PaperBroker):
         )
         return cur.rowcount or 0
 
-    def _process_shadow_liquidity(self, ticker: str, trades: List[TradePrint]) -> int:
-        """Advance the UNLIMITED-CASH shadow of every active uncapped maker order on ticker.
+    def _insert_tracker(self, **f) -> str:
+        now = f.pop("now", None) or utc_now_iso()
+        f.setdefault("tracker_id", f"TRK-{uuid.uuid4().hex[:12]}")
+        f.setdefault("created_utc", now)
+        f.setdefault("updated_utc", now)
+        f.setdefault("last_signal_utc", now)
+        cols = list(f.keys())
+        self.conn.execute(
+            f"INSERT INTO uncapped_trackers ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            tuple(f[c] for c in cols),
+        )
+        return f["tracker_id"]
 
-        capacity_qty = contracts that traded through our queue position while the strategy's order
-        would still be live (same FIFO / trade-through rules as process_fifo_trades, qty_remaining = inf).
-        The shadow keeps its OWN queue_ahead and last_trade_ts (shadow_queue_ahead_rem /
-        shadow_last_trade_ts), so no print is counted twice, and it keeps running after the
-        cash-limited real order is fully filled, until the order is canceled (real cancel, or the same
-        cancel predicate applied to the filled order) or the market settles.
-        capacity_qty is forced >= the real qty_filled. Ignores our own market impact.
+    def _find_live_tracker(self, account_id: str, key: str, order_type: str, unlinked_only: bool = False):
+        cond = "shadow_active = 1 AND settlement_result IS NULL" if order_type == "maker" else "settlement_result IS NULL"
+        if unlinked_only:
+            cond += " AND real_order_id IS NULL"
+        return self.conn.execute(
+            f"""
+            SELECT * FROM uncapped_trackers
+            WHERE account_id = ? AND dedup_key = ? AND order_type = ? AND {cond}
+            ORDER BY created_utc ASC LIMIT 1
+            """,
+            (account_id, key, order_type),
+        ).fetchone()
+
+    def _taker_uncounted_levels(
+        self, account_id: str, ticker: str, side: str, levels: List[Tuple[float, float]]
+    ) -> List[Tuple[float, float]]:
+        row = self.conn.execute(
+            """
+            SELECT MAX(limit_price) FROM uncapped_trackers
+            WHERE account_id = ? AND ticker = ? AND side = ? AND order_type = 'taker' AND settlement_result IS NULL
+            """,
+            (account_id, ticker, side),
+        ).fetchone()
+        ceiling = row[0] if row else None
+        if ceiling is None:
+            return list(levels)
+        return [(p, q) for p, q in levels if p > float(ceiling) + 1e-6]
+
+    @staticmethod
+    def _taker_capacity(levels: Iterable[Tuple[float, float]]) -> Tuple[int, float, float]:
+        q = 0
+        notional = 0.0
+        for p, a in levels:
+            take = int(math.floor(a))
+            if take > 0:
+                q += take
+                notional += p * take
+        fee = kalshi_taker_fee(q, notional / q) if q > 0 else 0.0
+        return q, round(notional, 6), fee
+
+    def track_uncapped_signal(
+        self,
+        account_id: str,
+        strategy: StrategyConfigV2,
+        ticker: str,
+        event_ticker: str,
+        station_code: str,
+        side: str,
+        price: float,
+        book: OrderBookSnapshot,
+        last_trade_ts_seen: float,
+        fair_prob: float,
+        close_time: Optional[str] = None,
+        max_price: Optional[float] = None,
+    ) -> Tuple[str, bool]:
+        """Create (or re-use) the unlimited-cash tracker for one valid signal. Returns (tracker_id, created).
+
+        Never touches cash/reservations/orders. Maker price = signal limit price; taker price = max price.
+        """
+        now = utc_now_iso()
+        close = norm_utc_iso(close_time)
+        is_maker = strategy.order_type == "maker"
+        limit = round(float(price if is_maker or max_price is None else max_price), 4)
+        key = tracker_dedup_key(ticker, side, strategy.strategy_id, limit)
+        existing = self._find_live_tracker(account_id, key, strategy.order_type)
+        if existing is not None:
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers
+                SET signal_count = signal_count + 1, last_signal_utc = ?,
+                    close_time_utc = COALESCE(close_time_utc, ?), updated_utc = ?
+                WHERE tracker_id = ?
+                """,
+                (now, close, now, existing["tracker_id"]),
+            )
+            self.conn.commit()
+            return existing["tracker_id"], False
+
+        common = dict(
+            account_id=account_id, strategy_id=strategy.strategy_id, ticker=ticker, event_ticker=event_ticker,
+            family=strategy.family, station_code=station_code, side=side, order_type=strategy.order_type,
+            limit_price=limit, signal_price=round(float(price), 4), dedup_key=key, fair_prob=fair_prob,
+            close_time_utc=close, now=now,
+        )
+        if is_maker:
+            q_ahead = float(book.bid_depth_at_or_above(side, limit))
+            tid = self._insert_tracker(
+                **common, queue_ahead_init=q_ahead, displayed_depth_at_placement=q_ahead,
+                shadow_queue_ahead_rem=q_ahead, shadow_last_trade_ts=float(last_trade_ts_seen), shadow_active=1,
+            )
+        else:
+            all_lv = book.ask_depth_at_or_below(side, limit)
+            cq, cn, fee = self._taker_capacity(self._taker_uncounted_levels(account_id, ticker, side, all_lv))
+            tid = self._insert_tracker(
+                **common, displayed_depth_at_placement=float(sum(a for _, a in all_lv)), capacity_qty=cq,
+                capacity_notional=cn, capacity_fee=fee, shadow_active=0, shadow_end_reason="TAKER_IMMEDIATE",
+                shadow_end_utc=now,
+            )
+        self.conn.commit()
+        return tid, True
+
+    def mark_tracker_unfunded(self, tracker_id: str, reason: str) -> bool:
+        """Record why the uncapped account did NOT place a real order for this signal (latest reason)."""
+        now = utc_now_iso()
+        cur = self.conn.execute(
+            """
+            UPDATE uncapped_trackers SET unfunded_reason = ?, unfunded_reason_utc = ?, updated_utc = ?
+            WHERE tracker_id = ? AND real_order_id IS NULL
+            """,
+            (reason, now, now, tracker_id),
+        )
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def _link_maker_order_tracker(
+        self, account_id, strategy, ticker, event_ticker, station_code, side, limit_price, qty, order_id,
+        queue_ahead, last_trade_ts_seen, fair_prob, now,
+    ) -> str:
+        key = tracker_dedup_key(ticker, side, strategy.strategy_id, limit_price)
+        live = self._find_live_tracker(account_id, key, "maker", unlinked_only=True)
+        if live is not None:
+            # Keep the tracker's own (earliest-signal) queue position / tape cursor; never double count.
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers
+                SET funded = 1, real_order_id = ?, real_qty_ordered = ?, funded_utc = ?, updated_utc = ?
+                WHERE tracker_id = ?
+                """,
+                (order_id, qty, now, now, live["tracker_id"]),
+            )
+            return live["tracker_id"]
+        # Shadow starts from the SAME queue position / tape cursor as the real order.
+        return self._insert_tracker(
+            account_id=account_id, strategy_id=strategy.strategy_id, ticker=ticker, event_ticker=event_ticker,
+            family=strategy.family, station_code=station_code, side=side, order_type="maker",
+            limit_price=limit_price, signal_price=limit_price, dedup_key=key, fair_prob=fair_prob, funded=1,
+            real_order_id=order_id, real_qty_ordered=qty, funded_utc=now, queue_ahead_init=queue_ahead,
+            displayed_depth_at_placement=queue_ahead, shadow_queue_ahead_rem=queue_ahead,
+            shadow_last_trade_ts=float(last_trade_ts_seen), shadow_active=1, source="order", now=now,
+        )
+
+    def _link_taker_order_tracker(
+        self, account_id, strategy, ticker, event_ticker, station_code, side, max_price, levels, order_id,
+        total_filled, total_notional, avg_price, fair_prob, now,
+    ) -> str:
+        limit = round(float(max_price), 4)
+        key = tracker_dedup_key(ticker, side, strategy.strategy_id, limit)
+        live = self._find_live_tracker(account_id, key, "taker", unlinked_only=True)
+        if live is not None:
+            cq, cn, fee = int(live["capacity_qty"]), float(live["capacity_notional"]), float(live["capacity_fee"])
+            if total_filled > cq:  # capacity is never below what was actually bought
+                cq, cn = total_filled, round(total_notional, 6)
+                fee = kalshi_taker_fee(cq, cn / cq)
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers
+                SET funded = 1, real_order_id = ?, real_qty_ordered = ?, funded_utc = ?, capacity_qty = ?,
+                    capacity_notional = ?, capacity_fee = ?, updated_utc = ?
+                WHERE tracker_id = ?
+                """,
+                (order_id, total_filled, now, cq, cn, fee, now, live["tracker_id"]),
+            )
+            return live["tracker_id"]
+        cq, cn, fee = self._taker_capacity(self._taker_uncounted_levels(account_id, ticker, side, levels))
+        if total_filled > cq:
+            cq, cn = total_filled, round(total_notional, 6)
+            fee = kalshi_taker_fee(cq, cn / cq)
+        return self._insert_tracker(
+            account_id=account_id, strategy_id=strategy.strategy_id, ticker=ticker, event_ticker=event_ticker,
+            family=strategy.family, station_code=station_code, side=side, order_type="taker",
+            limit_price=limit, signal_price=round(avg_price, 4), dedup_key=key, fair_prob=fair_prob, funded=1,
+            real_order_id=order_id, real_qty_ordered=total_filled, funded_utc=now,
+            displayed_depth_at_placement=float(sum(a for _, a in levels)), capacity_qty=cq, capacity_notional=cn,
+            capacity_fee=fee, shadow_active=0, shadow_end_reason="TAKER_IMMEDIATE", shadow_end_utc=now,
+            source="order", now=now,
+        )
+
+    @staticmethod
+    def _dedup_prints(trades: Optional[List[TradePrint]]) -> List[TradePrint]:
+        """Sorted by time, duplicate prints removed (same trade_id, or identical print if id missing)."""
+        seen = set()
+        out: List[TradePrint] = []
+        for tr in sorted(trades or [], key=lambda t: t.ts_epoch):
+            k = tr.trade_id or (tr.ts_epoch, tr.yes_price, tr.count, tr.taker_side)
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(tr)
+        return out
+
+    def _process_shadow_liquidity(self, ticker: str, trades: List[TradePrint]) -> int:
+        """Advance the UNLIMITED-CASH shadow of every live maker tracker on ticker (funded or not).
+
+        capacity_qty = contracts that traded through the tracker's queue position while the strategy's
+        order would still be live (same FIFO / trade-through rules as process_fifo_trades, qty = inf).
+        Each tracker keeps its OWN queue_ahead and tape cursor (prints at or before the cursor are
+        skipped exactly like a real order; duplicate prints in a batch are ignored), so no print is
+        counted twice per tracker. Funded trackers keep running after the cash-limited real order is
+        fully filled; capacity is forced >= the real qty_filled. Ignores our own market impact.
         """
         rows = self.conn.execute(
             """
-            SELECT ul.*, o.qty_filled AS real_qty_filled
-            FROM uncapped_liquidity ul JOIN orders o ON o.order_id = ul.order_id
-            WHERE ul.ticker = ? AND ul.shadow_active = 1 AND ul.order_type = 'maker'
+            SELECT t.*, o.qty_filled AS real_qty_filled
+            FROM uncapped_trackers t LEFT JOIN orders o ON o.order_id = t.real_order_id
+            WHERE t.ticker = ? AND t.shadow_active = 1 AND t.order_type = 'maker'
             """,
             (ticker,),
         ).fetchall()
         if not rows:
             return 0
-        sorted_trades = sorted(trades or [], key=lambda t: t.ts_epoch)
+        prints = self._dedup_prints(trades)
         updated = 0
         for r in rows:
             last_seen = float(r["shadow_last_trade_ts"])
@@ -511,7 +909,7 @@ class PaperBrokerV2(PaperBroker):
             limit_p = float(r["limit_price"])
             cap = int(r["capacity_qty"])
             new_last = last_seen
-            for tr in sorted_trades:
+            for tr in prints:
                 if tr.ts_epoch <= last_seen:
                     continue
                 new_last = max(new_last, tr.ts_epoch)
@@ -525,49 +923,301 @@ class PaperBrokerV2(PaperBroker):
             ):
                 self.conn.execute(
                     """
-                    UPDATE uncapped_liquidity
+                    UPDATE uncapped_trackers
                     SET shadow_queue_ahead_rem = ?, shadow_last_trade_ts = ?, capacity_qty = ?,
                         capacity_notional = ?, updated_utc = ?
-                    WHERE order_id = ?
+                    WHERE tracker_id = ?
                     """,
-                    (q_ahead, new_last, cap, round(cap * limit_p, 6), utc_now_iso(), r["order_id"]),
+                    (q_ahead, new_last, cap, round(cap * limit_p, 6), utc_now_iso(), r["tracker_id"]),
                 )
                 updated += 1
         self.conn.commit()
         return updated
 
+    def _run_hypothetical(self, label: str, fn, *args) -> Optional[int]:
+        """Run HYPOTHETICAL tracker bookkeeping isolated from the real path: any exception is logged and
+        its uncommitted tracker writes rolled back (real writes are always committed before this runs),
+        so it can never abort a cycle, real fills or real settlement."""
+        try:
+            return fn(*args)
+        except Exception as e:
+            log.warning("uncapped tracker %s failed (%s): %s", label, args[0] if args else "", e)
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            return None
+
     def process_fifo_trades(self, ticker: str, trades: List[TradePrint]) -> int:
-        """Base FIFO fills for ALL accounts (unchanged), then the uncapped shadow-capacity tracker."""
+        """Base FIFO fills for ALL accounts (unchanged), then the uncapped shadow-capacity trackers."""
         n = super().process_fifo_trades(ticker, trades)
         if trades:
-            self._process_shadow_liquidity(ticker, trades)
+            self._run_hypothetical("shadow liquidity", self._process_shadow_liquidity, ticker, trades)
         return n
 
     def cancel_order(self, order_id: str, reason: str) -> bool:
         ok = super().cancel_order(order_id, reason)
         if ok:
-            if self._end_shadow("order_id = ?", (order_id,), reason):
+            if self._end_shadow("real_order_id = ?", (order_id,), reason):
                 self.conn.commit()
         return ok
 
     def settle_market(self, ticker: str, result: str) -> int:
         n = super().settle_market(ticker, result)
-        if result.lower().strip() in ("yes", "no"):
-            if self._end_shadow("ticker = ?", (ticker,), f"MARKET_SETTLED ({result.lower().strip()})"):
-                self.conn.commit()
+        self._run_hypothetical("settlement", self.settle_trackers, ticker, result)
         return n
 
+    def settle_trackers(self, ticker: str, result: str) -> int:
+        """Record the HYPOTHETICAL settlement of every unsettled tracker on ticker (live, canceled, funded
+        or not). payout = capacity_qty if side == result else 0; fees = capacity_fee (maker $0, taker exact
+        fee); net = payout - capacity_notional - fees. Writes uncapped_trackers ONLY."""
+        result = (result or "").lower().strip()
+        if result not in ("yes", "no"):
+            return 0
+        self._end_shadow("ticker = ? AND settlement_result IS NULL", (ticker,), f"MARKET_SETTLED ({result})")
+        rows = self.conn.execute(
+            "SELECT * FROM uncapped_trackers WHERE ticker = ? AND settlement_result IS NULL", (ticker,)
+        ).fetchall()
+        now = utc_now_iso()
+        for r in rows:
+            payout, fees, net = hypothetical_settlement(
+                r["side"], result, int(r["capacity_qty"]), float(r["capacity_notional"]), float(r["capacity_fee"])
+            )
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers
+                SET settlement_result = ?, settled_utc = ?, hypo_payout = ?, hypo_fees = ?, hypo_net_pnl = ?,
+                    updated_utc = ?
+                WHERE tracker_id = ?
+                """,
+                (result, now, payout, fees, net, now, r["tracker_id"]),
+            )
+        self.conn.commit()
+        return len(rows)
+
     def _shadow_only_rows(self, ticker: Optional[str] = None):
-        """Active shadows whose real order is no longer resting (i.e. fully 'filled')."""
+        """Live maker trackers NOT backed by a resting real order (unfunded, or the real order is already
+        fully filled). Trackers backed by a resting order end when that order is canceled."""
         sql = """
-            SELECT o.*, ul.order_id AS ul_order_id
-            FROM uncapped_liquidity ul JOIN orders o ON o.order_id = ul.order_id
-            WHERE ul.shadow_active = 1 AND ul.order_type = 'maker'
-              AND o.status NOT IN ('open', 'partial')
+            SELECT t.* FROM uncapped_trackers t LEFT JOIN orders o ON o.order_id = t.real_order_id
+            WHERE t.shadow_active = 1 AND t.order_type = 'maker'
+              AND (o.order_id IS NULL OR o.status NOT IN ('open', 'partial'))
         """
         if ticker is None:
             return self.conn.execute(sql).fetchall()
-        return self.conn.execute(sql + " AND o.ticker = ?", (ticker,)).fetchall()
+        return self.conn.execute(sql + " AND t.ticker = ?", (ticker,)).fetchall()
+
+    def end_closed_trackers(self, now: Optional[str] = None) -> int:
+        """Stop accumulating on trackers whose market close time has passed (they still settle later)."""
+        now = now or utc_now_iso()
+        n = self._end_shadow(
+            "close_time_utc IS NOT NULL AND close_time_utc <= ? AND settlement_result IS NULL", (now,), "MARKET_CLOSED"
+        )
+        if n:
+            self.conn.commit()
+        return n
+
+    def update_tracker_close_times(self, close_by_ticker: Dict[str, Optional[str]]) -> int:
+        """Fill close_time_utc on unsettled trackers that lack it (e.g. migrated legacy rows)."""
+        n = 0
+        for t, c in close_by_ticker.items():
+            c = norm_utc_iso(c)
+            if c:
+                n += self.conn.execute(
+                    """
+                    UPDATE uncapped_trackers SET close_time_utc = ?
+                    WHERE ticker = ? AND close_time_utc IS NULL AND settlement_result IS NULL
+                    """,
+                    (c, t),
+                ).rowcount or 0
+        if n:
+            self.conn.commit()
+        return n
+
+    # ---- tracker-only settlement polling support -----------------------------
+
+    def tracker_settlement_candidates(self, now: str, exclude: Iterable[str] = ()) -> List[dict]:
+        """Unsettled tracker tickers whose close time has passed (or is unknown), oldest-checked first."""
+        ex = set(exclude)
+        out = []
+        for r in self.conn.execute(
+            """
+            SELECT ticker, MAX(close_time_utc) AS close_t, MAX(settle_last_checked_utc) AS last_chk
+            FROM uncapped_trackers WHERE settlement_result IS NULL GROUP BY ticker
+            """
+        ):
+            if r["ticker"] in ex:
+                continue
+            if r["close_t"] is not None and r["close_t"] > now:
+                continue
+            out.append({"ticker": r["ticker"], "close_time_utc": r["close_t"], "last_checked_utc": r["last_chk"]})
+        out.sort(key=lambda d: (d["last_checked_utc"] is not None, d["last_checked_utc"] or "",
+                                d["close_time_utc"] or "", d["ticker"]))
+        return out
+
+    def db_settlement_result(self, ticker: str) -> Optional[str]:
+        """A yes/no result already recorded in this DB for ticker (settled positions or trackers)."""
+        r = self.conn.execute(
+            """
+            SELECT settlement_result FROM positions
+            WHERE ticker = ? AND status = 'settled' AND settlement_result IN ('yes', 'no')
+            UNION ALL
+            SELECT settlement_result FROM uncapped_trackers WHERE ticker = ? AND settlement_result IN ('yes', 'no')
+            LIMIT 1
+            """,
+            (ticker, ticker),
+        ).fetchone()
+        return r[0] if r else None
+
+    def note_tracker_settle_check(self, tickers, now: Optional[str] = None) -> None:
+        """Mark tracker ticker(s) as settlement-checked now (one ticker or an iterable; one commit)."""
+        now = now or utc_now_iso()
+        for t in ([tickers] if isinstance(tickers, str) else list(tickers)):
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers SET settle_checks = settle_checks + 1, settle_last_checked_utc = ?
+                WHERE ticker = ? AND settlement_result IS NULL
+                """,
+                (now, t),
+            )
+        self.conn.commit()
+
+    # ---- maintenance polling state (persisted so the snapshot process can read it) ----
+
+    def get_tracker_meta(self, key: str) -> Optional[dict]:
+        r = self.conn.execute("SELECT value FROM uncapped_tracker_meta WHERE key = ?", (key,)).fetchone()
+        if not r:
+            return None
+        try:
+            return json.loads(r[0])
+        except ValueError:
+            return None
+
+    def set_tracker_meta(self, key: str, value: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO uncapped_tracker_meta (key, value, updated_utc) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_utc = excluded.updated_utc
+            """,
+            (key, json.dumps(value, sort_keys=True), utc_now_iso()),
+        )
+        self.conn.commit()
+
+    def uncapped_maint_candidates(self) -> Dict[str, dict]:
+        """{ticker: {"resting": bool, "trackers": n}} for tickers needing uncapped tape maintenance:
+        a resting real uncapped order and/or live maker trackers."""
+        unc = tuple(a for a in PAPER_ACCOUNTS_V2 if is_uncapped_account(a)) or ("__none__",)
+        ph = ",".join("?" for _ in unc)
+        out: Dict[str, dict] = {}
+        for r in self.conn.execute(
+            f"SELECT DISTINCT ticker FROM orders WHERE status IN ('open', 'partial') AND account_id IN ({ph})", unc
+        ):
+            out.setdefault(r[0], {"resting": False, "trackers": 0})["resting"] = True
+        for r in self.conn.execute(
+            """
+            SELECT ticker, COUNT(*) FROM uncapped_trackers
+            WHERE shadow_active = 1 AND order_type = 'maker' GROUP BY ticker
+            """
+        ):
+            out.setdefault(r[0], {"resting": False, "trackers": 0})["trackers"] = int(r[1])
+        return out
+
+    def maint_last_polled(self) -> Dict[str, Optional[str]]:
+        return {r[0]: r[1] for r in self.conn.execute("SELECT ticker, last_polled_utc FROM uncapped_maint_state")}
+
+    def record_maint_cycle(self, cycle_num: int, plan: dict, poll_ok: Dict[str, bool]) -> dict:
+        """Persist one cycle's maintenance outcome: per-ticker LRU poll state (failed polls rotate too),
+        per-tracker skip/fail counters, latest-cycle summary and cumulative totals (uncapped tables only)."""
+        now = utc_now_iso()
+        trk = plan.get("trackers_by_ticker", {})
+
+        def _upsert(t: str, polled: bool, ok: bool, skipped: bool) -> None:
+            self.conn.execute(
+                """
+                INSERT INTO uncapped_maint_state (ticker, last_polled_utc, last_ok_utc, polls, fails, skipped_cycles, updated_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ticker) DO UPDATE SET
+                    last_polled_utc = COALESCE(excluded.last_polled_utc, last_polled_utc),
+                    last_ok_utc = COALESCE(excluded.last_ok_utc, last_ok_utc),
+                    polls = polls + excluded.polls, fails = fails + excluded.fails,
+                    skipped_cycles = skipped_cycles + excluded.skipped_cycles, updated_utc = excluded.updated_utc
+                """,
+                (t, now if polled else None, now if ok else None, int(polled), int(polled and not ok),
+                 int(skipped), now),
+            )
+
+        polled = list(plan.get("polled", []))
+        failed = [t for t in polled if not poll_ok.get(t, False)]
+        for t in polled:
+            _upsert(t, True, poll_ok.get(t, False), False)
+        excluded = [t for t in plan.get("excluded_capped", []) if t not in polled]
+        skipped = list(plan.get("skipped_limit", [])) + list(plan.get("skipped_backoff", [])) + excluded
+        for t in skipped:
+            _upsert(t, False, False, True)
+        for t in skipped:
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers SET maint_skip_count = maint_skip_count + 1
+                WHERE ticker = ? AND shadow_active = 1 AND order_type = 'maker'
+                """,
+                (t,),
+            )
+        for t in failed:
+            self.conn.execute(
+                """
+                UPDATE uncapped_trackers SET maint_fail_count = maint_fail_count + 1
+                WHERE ticker = ? AND shadow_active = 1 AND order_type = 'maker'
+                """,
+                (t,),
+            )
+
+        def _n(ts: Iterable[str]) -> int:
+            return sum(int(trk.get(t, 0)) for t in ts)
+
+        latest = {
+            "cycle_num": cycle_num,
+            "ts_utc": now,
+            "maint_limit": plan.get("maint_limit"),
+            "base_limit": plan.get("base_limit"),
+            "backoff_level": plan.get("backoff_level"),
+            "recent_429": plan.get("recent_429"),
+            "candidate_markets": len(plan.get("candidates", [])),
+            "candidate_trackers": _n(plan.get("candidates", [])),
+            "covered_by_scan_markets": len(plan.get("in_scan", [])),
+            "polled_markets": len(polled),
+            "polled_ok_markets": len(polled) - len(failed),
+            "failed_markets": len(failed),
+            "failed_trackers": _n(failed),
+            "skipped_limit_markets": len(plan.get("skipped_limit", [])),
+            "skipped_limit_trackers": _n(plan.get("skipped_limit", [])),
+            "skipped_backoff_markets": len(plan.get("skipped_backoff", [])),
+            "skipped_backoff_trackers": _n(plan.get("skipped_backoff", [])),
+            "not_discovered_markets": len(plan.get("not_discovered", [])),
+            "not_discovered_trackers": _n(plan.get("not_discovered", [])),
+            "excluded_capped_markets": len(excluded),
+            "excluded_capped_trackers": _n(excluded),
+            "reserved_tracker_slots": plan.get("reserved_tracker_slots"),
+        }
+        # Every candidate outside the scan that was not (successfully) polled this cycle: limit, backoff,
+        # failed polls, and excluded_capped (a capped account rests there, so the uncapped-only
+        # maintenance path must not poll it).
+        latest["skipped_markets"] = (latest["skipped_limit_markets"] + latest["skipped_backoff_markets"]
+                                     + latest["failed_markets"] + latest["excluded_capped_markets"])
+        latest["skipped_trackers"] = (latest["skipped_limit_trackers"] + latest["skipped_backoff_trackers"]
+                                      + latest["failed_trackers"] + latest["excluded_capped_trackers"])
+        cum = self.get_tracker_meta(MAINT_CUM_KEY) or {}
+        for k in ("polled_markets", "failed_markets", "failed_trackers", "skipped_limit_markets",
+                  "skipped_limit_trackers", "skipped_backoff_markets", "skipped_backoff_trackers",
+                  "not_discovered_trackers", "excluded_capped_markets", "excluded_capped_trackers",
+                  "skipped_markets", "skipped_trackers"):
+            cum[k] = int(cum.get(k, 0)) + int(latest[k])
+        cum["cycles"] = int(cum.get("cycles", 0)) + 1
+        cum["backoff_cycles"] = int(cum.get("backoff_cycles", 0)) + (1 if plan.get("backoff_level") not in (None, "normal") else 0)
+        cum.setdefault("since_utc", now)
+        self.conn.commit()
+        self.set_tracker_meta(MAINT_META_KEY, latest)
+        self.set_tracker_meta(MAINT_CUM_KEY, cum)
+        return latest
 
     def place_maker_order(
         self,
@@ -651,20 +1301,10 @@ class PaperBrokerV2(PaperBroker):
             ),
         )
         if uncapped:
-            # Shadow starts from the SAME queue position / tape cursor as the real order.
-            self.conn.execute(
-                """
-                INSERT OR IGNORE INTO uncapped_liquidity
-                (order_id, account_id, strategy_id, ticker, side, order_type, limit_price, qty_ordered,
-                 queue_ahead_init, displayed_depth_at_placement, shadow_queue_ahead_rem,
-                 shadow_last_trade_ts, capacity_qty, capacity_notional, shadow_active,
-                 created_utc, updated_utc)
-                VALUES (?, ?, ?, ?, ?, 'maker', ?, ?, ?, ?, ?, ?, 0, 0.0, 1, ?, ?)
-                """,
-                (
-                    order_id, account_id, strategy.strategy_id, ticker, side, limit_price, qty,
-                    queue_ahead, queue_ahead, queue_ahead, float(last_trade_ts_seen), now, now,
-                ),
+            # Link to the live tracker for this signal (created by the engine) or start a new funded one.
+            self._link_maker_order_tracker(
+                account_id, strategy, ticker, event_ticker, station_code, side, limit_price, qty, order_id,
+                queue_ahead, last_trade_ts_seen, fair_prob, now,
             )
         self.conn.commit()
         return order_id
@@ -831,23 +1471,10 @@ class PaperBrokerV2(PaperBroker):
         )
         if uncapped:
             # Taker unlimited-cash capacity = displayed ask depth at or below max_price at placement
-            # (ignores our own market impact). No shadow tape tracking for immediate takers.
-            cap_qty = sum(int(math.floor(a)) for _, a in levels)
-            cap_notional = sum(p * int(math.floor(a)) for p, a in levels)
-            self.conn.execute(
-                """
-                INSERT OR IGNORE INTO uncapped_liquidity
-                (order_id, account_id, strategy_id, ticker, side, order_type, limit_price, qty_ordered,
-                 queue_ahead_init, displayed_depth_at_placement, shadow_queue_ahead_rem,
-                 shadow_last_trade_ts, capacity_qty, capacity_notional, shadow_active,
-                 shadow_end_reason, shadow_end_utc, created_utc, updated_utc)
-                VALUES (?, ?, ?, ?, ?, 'taker', ?, ?, 0.0, ?, 0.0, 0.0, ?, ?, 0, 'TAKER_IMMEDIATE', ?, ?, ?)
-                """,
-                (
-                    order_id, account_id, strategy.strategy_id, ticker, side, round(avg_price, 4),
-                    total_filled, float(sum(a for _, a in levels)), max(cap_qty, total_filled),
-                    round(max(cap_notional, total_notional), 6), now, now, now,
-                ),
+            # (ignores our own market impact). Links to the live taker tracker for this signal if any.
+            self._link_taker_order_tracker(
+                account_id, strategy, ticker, event_ticker, station_code, side, max_price, levels, order_id,
+                total_filled, total_notional, avg_price, fair_prob, now,
             )
         self._update_equity_metrics(account_id)
         self.conn.commit()
@@ -864,11 +1491,12 @@ class PaperBrokerV2(PaperBroker):
             if r["strategy_id"] not in active_ids:
                 self.cancel_order(r["order_id"], "STRATEGY_DISABLED_V2_1")
                 canceled += 1
-        # KW-29 shadow-cancel: same predicate for fully-filled uncapped orders still shadow-tracked.
+        # KW-29 shadow-cancel: same predicate for live trackers not backed by a resting real order
+        # (unfunded signals, or the real order is fully filled).
         ended = 0
         for r in self._shadow_only_rows():
             if r["strategy_id"] not in active_ids:
-                ended += self._end_shadow("order_id = ?", (r["order_id"],), "STRATEGY_DISABLED_V2_1")
+                ended += self._end_shadow("tracker_id = ?", (r["tracker_id"],), "STRATEGY_DISABLED_V2_1")
         if ended:
             self.conn.commit()
         return canceled
@@ -900,16 +1528,17 @@ class PaperBrokerV2(PaperBroker):
                 self.cancel_order(o["order_id"], reason)
                 canceled += 1
 
-        # KW-29 shadow-cancel: apply the IDENTICAL predicate to fully-filled uncapped maker orders whose
-        # unlimited-cash shadow is still live on this ticker; the strategy's order would have been
-        # canceled here, so shadow capacity tracking stops (not counted as a real cancel).
+        # KW-29 shadow-cancel: apply the IDENTICAL predicate to every live maker tracker on this ticker
+        # that is not backed by a resting real order (unfunded signal, or real order fully filled); the
+        # strategy's order would have been canceled here, so capacity tracking stops (not a real cancel).
+        # Trackers backed by a resting real order end via cancel_order above.
         ended = 0
         for o in self._shadow_only_rows(ticker):
             reason = self._stale_cancel_reason(
                 o, book, current_fair_yes, station_stale, asos_has_precip, asos_has_trace
             )
             if reason:
-                ended += self._end_shadow("order_id = ?", (o["order_id"],), reason)
+                ended += self._end_shadow("tracker_id = ?", (o["tracker_id"],), reason)
         if ended:
             self.conn.commit()
 

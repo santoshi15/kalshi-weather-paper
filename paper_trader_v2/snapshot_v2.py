@@ -36,11 +36,21 @@ DEFAULT_ACCOUNT_V2 = "acct_v2_2500"
 UNCAPPED_ACCOUNT_V2 = "acct_v2_2500_uncapped"
 UNCAPPED_NOTE = (
     "Uncapped paper account: same v2.1 signals/gates/cancels as the capped accounts, no portfolio caps, "
-    "no drawdown halt. capacity_qty = contracts that traded through our FIFO queue position on the real "
-    "Kalshi tape while the strategy's order would still be live (unlimited cash); for takers = displayed "
-    "ask depth at or below max price at placement. Capacity IGNORES OUR OWN MARKET IMPACT (a large real "
-    "order would change the book/queue). Not part of the shared $2,500 All Live total."
+    "no drawdown halt. Every valid signal gets an unlimited-cash capacity tracker, whether or not the "
+    "account could fund it: capacity_qty = contracts that traded through our FIFO queue position on the real "
+    "Kalshi tape while the strategy's order would still be live; for takers = displayed ask depth at or below "
+    "max price. Capacity IGNORES OUR OWN MARKET IMPACT (a large real order would change the book/queue). "
+    "Not part of the shared $2,500 All Live total."
 )
+HYPOTHETICAL_NOTE = (
+    "HYPOTHETICAL P&L: each tracker's full capacity settled at $1 (winning side) / $0, minus capacity cost and "
+    "fees (maker $0; taker exact Kalshi taker fee). Completely separate from the account's real paper P&L; "
+    "ignores our own market impact. Independent trackers on the same ticker (different side/price/strategy) "
+    "can count the same trade prints, so totals can overlap. Funded = the uncapped account placed a real "
+    "paper order for the signal (real fills are part of the capacity); unfunded = no real order "
+    "(see unfunded_reason)."
+)
+MAX_EXPORTED_TRACKER_ROWS = 300  # rows are capped; totals always cover every tracker
 
 sys.path.insert(0, os.path.join(ROOT, "dashboard"))
 with contextlib.redirect_stdout(io.StringIO()):
@@ -72,9 +82,60 @@ def _write_atomic(dest_path: str, payload_text: str) -> None:
         raise
 
 
+def _empty_bucket() -> dict:
+    return {
+        "signals": 0, "live": 0, "capacity_qty": 0, "capacity_notional": 0.0, "capacity_fees": 0.0,
+        "settled": 0, "settled_capacity_qty": 0, "hypo_payout": 0.0, "hypo_fees": 0.0, "hypo_net_pnl": 0.0,
+        "wins": 0,
+    }
+
+
+def _add(b: dict, r: dict) -> None:
+    b["signals"] += 1
+    b["live"] += 1 if r["shadow_active"] else 0
+    b["capacity_qty"] += int(r["capacity_qty"] or 0)
+    b["capacity_notional"] += float(r["capacity_notional"] or 0.0)
+    b["capacity_fees"] += float(r["capacity_fee"] or 0.0)
+    if r["settlement_result"] in ("yes", "no"):
+        b["settled"] += 1
+        b["settled_capacity_qty"] += int(r["capacity_qty"] or 0)
+        b["hypo_payout"] += float(r["hypo_payout"] or 0.0)
+        b["hypo_fees"] += float(r["hypo_fees"] or 0.0)
+        b["hypo_net_pnl"] += float(r["hypo_net_pnl"] or 0.0)
+        b["wins"] += 1 if r["side"] == r["settlement_result"] else 0
+
+
+def _round_bucket(b: dict) -> dict:
+    for k in ("capacity_notional", "capacity_fees", "hypo_payout", "hypo_fees", "hypo_net_pnl"):
+        b[k] = round(b[k], 4)
+    b["pending_settlement"] = b["signals"] - b["settled"]
+    return b
+
+
+def _meta(conn: sqlite3.Connection, key: str):
+    try:
+        r = conn.execute("SELECT value, updated_utc FROM uncapped_tracker_meta WHERE key = ?", (key,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if not r:
+        return None
+    try:
+        v = json.loads(r[0])
+    except ValueError:
+        return None
+    if isinstance(v, dict):
+        v.setdefault("updated_utc", r[1])
+    return v
+
+
 def build_uncapped_section(conn: sqlite3.Connection, account_id: str = UNCAPPED_ACCOUNT_V2) -> dict:
-    """Uncapped account summary + per-order liquidity capacity rows (read-only; tolerant of old DBs)."""
-    out = {"account_id": account_id, "note": UNCAPPED_NOTE, "account": None, "rows": [], "totals": {}}
+    """Uncapped account summary + per-signal liquidity-capacity trackers (read-only; tolerant of old DBs).
+
+    totals keep the KW-29 keys (orders = real uncapped orders, actual_filled_*, capacity_* now across ALL
+    trackers) and add signals_tracked, funded/unfunded buckets and HYPOTHETICAL settled P&L.
+    """
+    out = {"account_id": account_id, "note": UNCAPPED_NOTE, "hypothetical_note": HYPOTHETICAL_NOTE,
+           "account": None, "rows": [], "totals": {}, "maintenance": None, "settlement_polling": None}
     acct = conn.execute("SELECT * FROM accounts WHERE account_id = ?", (account_id,)).fetchone()
     if acct is not None:
         a = dict(acct)
@@ -83,20 +144,45 @@ def build_uncapped_section(conn: sqlite3.Connection, account_id: str = UNCAPPED_
         )
         out["account"] = a
         out["label"] = a.get("label")
-    has_tbl = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='uncapped_liquidity'"
-    ).fetchone()
-    rows = []
-    if has_tbl:
+    tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    rows: list = []
+    if "uncapped_trackers" in tbls:
         rows = [
             dict(r)
             for r in conn.execute(
                 """
-                SELECT ul.order_id, ul.strategy_id, ul.ticker, ul.side, ul.order_type, ul.limit_price,
-                       ul.qty_ordered, ul.queue_ahead_init, ul.displayed_depth_at_placement,
-                       ul.capacity_qty, ul.capacity_notional, ul.shadow_active, ul.shadow_end_reason,
-                       ul.shadow_end_utc, ul.created_utc,
-                       o.status, o.qty_filled AS actual_filled_qty,
+                SELECT t.tracker_id, t.real_order_id AS order_id, t.strategy_id, t.ticker, t.side, t.order_type,
+                       t.limit_price, t.signal_price, t.real_qty_ordered AS qty_ordered, t.queue_ahead_init,
+                       t.displayed_depth_at_placement, t.capacity_qty, t.capacity_notional, t.capacity_fee,
+                       t.shadow_active, t.shadow_end_reason, t.shadow_end_utc, t.created_utc, t.close_time_utc,
+                       t.funded, t.unfunded_reason, t.signal_count, t.settlement_result, t.settled_utc,
+                       t.hypo_payout, t.hypo_fees, t.hypo_net_pnl, t.maint_skip_count, t.maint_fail_count,
+                       t.source,
+                       o.status, COALESCE(o.qty_filled, 0) AS actual_filled_qty,
+                       COALESCE((SELECT SUM(f.notional) FROM fills f
+                                 WHERE t.real_order_id IS NOT NULL AND f.order_id = t.real_order_id), 0.0)
+                           AS actual_filled_notional
+                FROM uncapped_trackers t LEFT JOIN orders o ON o.order_id = t.real_order_id
+                WHERE t.account_id = ?
+                ORDER BY t.created_utc DESC
+                """,
+                (account_id,),
+            )
+        ]
+    elif "uncapped_liquidity" in tbls:  # pre-KW-29b DB: legacy per-order rows are all funded
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT ul.order_id AS tracker_id, ul.order_id, ul.strategy_id, ul.ticker, ul.side, ul.order_type,
+                       ul.limit_price, ul.limit_price AS signal_price, ul.qty_ordered, ul.queue_ahead_init,
+                       ul.displayed_depth_at_placement, ul.capacity_qty, ul.capacity_notional,
+                       0.0 AS capacity_fee, ul.shadow_active, ul.shadow_end_reason, ul.shadow_end_utc,
+                       ul.created_utc, NULL AS close_time_utc, 1 AS funded, NULL AS unfunded_reason,
+                       1 AS signal_count, NULL AS settlement_result, NULL AS settled_utc, NULL AS hypo_payout,
+                       NULL AS hypo_fees, NULL AS hypo_net_pnl, 0 AS maint_skip_count, 0 AS maint_fail_count,
+                       'legacy_uncapped_liquidity' AS source,
+                       o.status, COALESCE(o.qty_filled, 0) AS actual_filled_qty,
                        COALESCE((SELECT SUM(f.notional) FROM fills f WHERE f.order_id = ul.order_id), 0.0)
                            AS actual_filled_notional
                 FROM uncapped_liquidity ul LEFT JOIN orders o ON o.order_id = ul.order_id
@@ -106,25 +192,77 @@ def build_uncapped_section(conn: sqlite3.Connection, account_id: str = UNCAPPED_
                 (account_id,),
             )
         ]
+    funded_b, unfunded_b = _empty_bucket(), _empty_bucket()
+    reasons: dict = {}
+    act_q = 0
+    act_n = 0.0
+    partial = 0
     for r in rows:
         r["actual_filled_qty"] = int(r["actual_filled_qty"] or 0)
         r["actual_filled_notional"] = round(float(r["actual_filled_notional"] or 0.0), 6)
-    act_q = sum(r["actual_filled_qty"] for r in rows)
-    cap_q = sum(int(r["capacity_qty"] or 0) for r in rows)
-    act_n = round(sum(r["actual_filled_notional"] for r in rows), 4)
-    cap_n = round(sum(float(r["capacity_notional"] or 0.0) for r in rows), 4)
-    out["rows"] = rows
+        funded = bool(r["funded"])
+        if funded:
+            # partial funding: the unlimited-cash capacity exceeded what the cash-limited real order bought
+            r["funding_status"] = "funded_partial" if int(r["capacity_qty"] or 0) > r["actual_filled_qty"] else "funded"
+            r["unfunded_capacity_qty"] = max(0, int(r["capacity_qty"] or 0) - r["actual_filled_qty"])
+            partial += 1 if r["funding_status"] == "funded_partial" else 0
+            act_q += r["actual_filled_qty"]
+            act_n += r["actual_filled_notional"]
+            _add(funded_b, r)
+        else:
+            r["funding_status"] = "unfunded"
+            r["unfunded_capacity_qty"] = int(r["capacity_qty"] or 0)
+            reasons[r["unfunded_reason"] or "UNKNOWN"] = reasons.get(r["unfunded_reason"] or "UNKNOWN", 0) + 1
+            _add(unfunded_b, r)
+    funded_b["actual_filled_qty"] = act_q
+    funded_b["actual_filled_notional"] = round(act_n, 4)
+    funded_b["partial_signals"] = partial
+    funded_b["unfunded_remainder_qty"] = sum(r["unfunded_capacity_qty"] for r in rows if r["funded"])
+    unfunded_b["reasons"] = dict(sorted(reasons.items(), key=lambda kv: -kv[1]))
+    allb = _empty_bucket()
+    for r in rows:
+        _add(allb, r)
+    _round_bucket(funded_b)
+    _round_bucket(unfunded_b)
+    _round_bucket(allb)
+    cap_q = allb["capacity_qty"]
+    out["rows"] = rows[:MAX_EXPORTED_TRACKER_ROWS]
+    out["rows_total"] = len(rows)
+    out["rows_exported"] = len(out["rows"])
+    out["rows_truncated"] = len(rows) > MAX_EXPORTED_TRACKER_ROWS
     out["totals"] = {
-        "orders": len(rows),
-        "maker_orders": sum(1 for r in rows if r["order_type"] == "maker"),
-        "taker_orders": sum(1 for r in rows if r["order_type"] == "taker"),
-        "shadow_active": sum(1 for r in rows if r["shadow_active"]),
+        # KW-29 keys (orders = real uncapped orders; capacity_* now covers ALL trackers)
+        "orders": sum(1 for r in rows if r["order_id"]),
+        "maker_orders": sum(1 for r in rows if r["order_id"] and r["order_type"] == "maker"),
+        "taker_orders": sum(1 for r in rows if r["order_id"] and r["order_type"] == "taker"),
+        "shadow_active": allb["live"],
         "actual_filled_qty": act_q,
         "capacity_qty": cap_q,
-        "actual_filled_notional": act_n,
-        "capacity_notional": cap_n,
+        "actual_filled_notional": round(act_n, 4),
+        "capacity_notional": allb["capacity_notional"],
         "capacity_utilization_pct": round(100.0 * act_q / cap_q, 2) if cap_q > 0 else None,
+        # KW-29b per-signal totals (HYPOTHETICAL P&L, net of fees)
+        "signals_tracked": allb["signals"],
+        "signals_live": allb["live"],
+        "capacity_fees": allb["capacity_fees"],
+        "settled_signals": allb["settled"],
+        "pending_settlement": allb["pending_settlement"],
+        "hypo_payout": allb["hypo_payout"],
+        "hypo_fees": allb["hypo_fees"],
+        "hypo_net_pnl": allb["hypo_net_pnl"],
+        "funded": funded_b,
+        "unfunded": unfunded_b,
+        # per-tracker maintenance undercount visibility (sums of per-tracker counters, all rows)
+        "maint_skip_tracker_cycles": sum(int(r["maint_skip_count"] or 0) for r in rows),
+        "maint_fail_tracker_cycles": sum(int(r["maint_fail_count"] or 0) for r in rows),
+        "trackers_ever_skipped": sum(1 for r in rows if int(r["maint_skip_count"] or 0) > 0),
     }
+    if "uncapped_tracker_meta" in tbls:
+        latest = _meta(conn, "maint_latest")
+        cum = _meta(conn, "maint_cumulative")
+        if latest or cum:
+            out["maintenance"] = {"latest": latest, "cumulative": cum}
+        out["settlement_polling"] = _meta(conn, "settle_latest")
     return out
 
 

@@ -120,7 +120,8 @@ class BrokerTestBase(unittest.TestCase):
         return float(self.acct(aid)["cash_available"])
 
     def liq(self, oid):
-        return self.broker.conn.execute("SELECT * FROM uncapped_liquidity WHERE order_id = ?", (oid,)).fetchone()
+        # KW-29b: capacity lives in uncapped_trackers, linked to the real order by real_order_id.
+        return self.broker.conn.execute("SELECT * FROM uncapped_trackers WHERE real_order_id = ?", (oid,)).fetchone()
 
     def order(self, oid):
         return self.broker.conn.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
@@ -411,6 +412,7 @@ class TestIdempotentMigration(unittest.TestCase):
                 for t in ("orders", "fills", "positions"):
                     self.assertEqual(b2.conn.execute(f"SELECT COUNT(*) FROM {t} WHERE account_id=?", (UNC,)).fetchone()[0], 0)
                 self.assertEqual(b2.conn.execute("SELECT COUNT(*) FROM uncapped_liquidity").fetchone()[0], 0)
+                self.assertEqual(b2.conn.execute("SELECT COUNT(*) FROM uncapped_trackers").fetchone()[0], 0)
                 b2.close()
 
 

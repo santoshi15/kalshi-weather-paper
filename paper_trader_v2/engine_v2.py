@@ -30,7 +30,7 @@ import requests
 sys.path.insert(0, "/workspace/kalshi-weather")
 
 from paper_trader.paper_broker import OrderBookSnapshot, TradePrint, utc_now_iso
-from paper_trader_v2.broker_v2 import PaperBrokerV2
+from paper_trader_v2.broker_v2 import SETTLE_META_KEY, PaperBrokerV2
 from paper_trader_v2.snapshot_v2 import export_v2_snapshot
 from paper_trader_v2.stations_v2 import (
     STATIONS_V2,
@@ -43,6 +43,7 @@ from paper_trader_v2.strategies_v2_frozen import (
     PAPER_ACCOUNTS_V2,
     UNCAPPED_ACCOUNT_IDS,
     StrategyConfigV2,
+    is_uncapped_account,
     kalshi_taker_fee,
 )
 from weather_engine.fair_value import (
@@ -750,17 +751,66 @@ def evaluate_strategy_candidate_v2(
     return results
 
 
-MAX_UNCAPPED_MAINT_MARKETS = 20
+MAX_UNCAPPED_MAINT_MARKETS = 20      # per-cycle cap on EXTRA (outside-scan) uncapped polls; never raised
+MIN_UNCAPPED_MAINT_MARKETS = 5       # floor: maintenance never stops entirely, whatever the 429 rate
+MAINT_BACKOFF_WINDOW_MIN = 15.0      # only engine_health rows this recent count for 429 backoff
+# (min 429s per cycle, budget, level), highest first. Thresholds come from observed live counts: every
+# recorded cycle has some 429s (avg ~134, recent 121-199, max 238), so "any 429" is NOT a signal.
+MAINT_429_TIERS = ((200, MIN_UNCAPPED_MAINT_MARKETS, "heavy"), (100, 10, "reduced"))
+TRACKER_SETTLE_BATCH_SIZE = 50       # tracker-only tickers per batched GET /markets?tickers=... request
+TRACKER_SETTLE_BATCHES_PER_CYCLE = 1 # batched tracker settlement requests per cycle (any 429 level)
+TRACKER_SETTLE_RECHECK_SEC = 600.0   # min seconds between settlement polls of the same tracker ticker
 
 
-def select_scan_markets(broker: PaperBrokerV2, markets: List[dict]) -> Tuple[List[dict], List[dict]]:
+def maint_429_pressure(recent_429: List[int], current_429: int = 0) -> float:
+    """429 pressure: mean 429s over the last (up to) 3 cycles, or the count so far this cycle if higher."""
+    last3 = [max(0, int(h or 0)) for h in recent_429[:3]]
+    avg = (sum(last3) / len(last3)) if last3 else 0.0
+    return max(avg, float(max(0, int(current_429 or 0))))
+
+
+def maint_budget(recent_429: List[int], current_429: int = 0) -> Tuple[int, str]:
+    """Extra-poll budget from recent 429 COUNTS (newest first; previous cycles within the backoff window).
+
+    pressure = max(mean of last 3 cycles, so far this cycle)
+    normal (20):  pressure < 100
+    reduced (10): 100 <= pressure < 200   (typical live load)
+    heavy (5):    pressure >= 200
+    Never below MIN_UNCAPPED_MAINT_MARKETS. The normal 100-market scan is never affected.
+    """
+    pressure = maint_429_pressure(recent_429, current_429)
+    for threshold, budget, level in MAINT_429_TIERS:
+        if pressure >= threshold:
+            return max(MIN_UNCAPPED_MAINT_MARKETS, min(budget, MAX_UNCAPPED_MAINT_MARKETS)), level
+    return MAX_UNCAPPED_MAINT_MARKETS, "normal"
+
+
+def maint_tracker_reserve(limit: int) -> int:
+    """Slots kept for tracker-only tickers (no resting real uncapped order) so they never starve: 1/4."""
+    return max(1, int(limit) // 4) if limit > 0 else 0
+
+
+def select_scan_markets(
+    broker: PaperBrokerV2,
+    markets: List[dict],
+    maint_limit: int = MAX_UNCAPPED_MAINT_MARKETS,
+    plan: Optional[dict] = None,
+) -> Tuple[List[dict], List[dict]]:
     """Return (scan_markets, maint_markets).
 
     scan_markets is computed EXACTLY as before KW-29 but with the "has resting order" priority taken
-    from CAPPED accounts only, so the uncapped account's extra resting orders can never change which
-    100 markets the capped accounts scan or the scan order. maint_markets (<= 20) are tickers outside
-    that set where the uncapped account has a resting order or an active shadow-liquidity tracker and
-    no capped account has a resting order; they get fills/shadow/cancel maintenance only.
+    from CAPPED accounts only, so the uncapped account's extra resting orders / trackers can never change
+    which 100 markets the capped accounts scan or the scan order.
+
+    maint_markets: tickers outside that set where the uncapped account has a resting order or a live
+    maker tracker (funded or not) and no capped account has a resting order; they get fills/shadow/cancel
+    maintenance only. Tickers inside the scan set reuse the scan's book/tape (no extra request).
+    Budget: lim = clamp(maint_limit, MIN_UNCAPPED_MAINT_MARKETS, 20). Tickers with a resting REAL
+    uncapped order go first, but maint_tracker_reserve(lim) slots are kept for tracker-only tickers;
+    within each group least-recently-POLLED first (failed polls rotate too) so nothing starves. Unpolled
+    eligible tickers are reported in plan (skipped_backoff up to 20 - lim, the rest skipped_limit).
+    Any failure in the maintenance selection is logged and yields no maintenance markets; the scan
+    selection is unaffected.
     """
     unc = tuple(UNCAPPED_ACCOUNT_IDS) or ("__none__",)
     ph = ",".join("?" for _ in unc)
@@ -778,21 +828,62 @@ def select_scan_markets(broker: PaperBrokerV2, markets: List[dict]) -> Tuple[Lis
         )
     )
     scan_markets = markets[:100]
+    try:
+        return scan_markets, _select_maint_markets(broker, markets, scan_markets, open_order_tickers,
+                                                   maint_limit, plan)
+    except Exception as e:
+        log.warning("uncapped maintenance selection failed (scan unaffected): %s", e)
+        if plan is not None:
+            plan["selection_error"] = str(e)
+        return scan_markets, []
+
+
+def _select_maint_markets(
+    broker: PaperBrokerV2, markets: List[dict], scan_markets: List[dict], open_order_tickers: set,
+    maint_limit: int, plan: Optional[dict],
+) -> List[dict]:
     scan_set = {m["ticker"] for m in scan_markets}
-    unc_tickers = set(
-        r[0] for r in broker.conn.execute(
-            f"""
-            SELECT ticker FROM orders WHERE status IN ('open', 'partial') AND account_id IN ({ph})
-            UNION SELECT ticker FROM uncapped_liquidity WHERE shadow_active = 1 AND order_type = 'maker'
-            """,
-            unc,
-        ).fetchall()
-    )
-    maint = [
-        m for m in markets[100:]
-        if m["ticker"] in unc_tickers and m["ticker"] not in scan_set and m["ticker"] not in open_order_tickers
-    ]
-    return scan_markets, maint[:MAX_UNCAPPED_MAINT_MARKETS]
+    by_ticker = {m["ticker"]: m for m in markets}
+
+    cands = broker.uncapped_maint_candidates()
+    last_polled = broker.maint_last_polled()
+    in_scan, not_disc, excluded, eligible = [], [], [], []
+    for t in sorted(cands):
+        if t in scan_set:
+            in_scan.append(t)
+        elif t not in by_ticker:
+            not_disc.append(t)
+        elif t in open_order_tickers:
+            excluded.append(t)
+        else:
+            eligible.append(t)
+    lru = lambda t: (last_polled.get(t) or "", t)
+    resting = sorted((t for t in eligible if cands[t]["resting"]), key=lru)
+    trk_only = sorted((t for t in eligible if not cands[t]["resting"]), key=lru)
+    base = MAX_UNCAPPED_MAINT_MARKETS
+    lim = max(MIN_UNCAPPED_MAINT_MARKETS, min(int(maint_limit), base))
+    reserve = min(len(trk_only), maint_tracker_reserve(lim))
+    n_rest = min(len(resting), lim - reserve)
+    n_trk = min(len(trk_only), lim - n_rest)
+    polled = resting[:n_rest] + trk_only[:n_trk]
+    # priority order of everything eligible; unpolled ones are reported as skipped
+    unpolled = resting[n_rest:] + trk_only[n_trk:]
+    n_backoff = base - lim
+    if plan is not None:
+        plan.update({
+            "maint_limit": lim,
+            "base_limit": base,
+            "reserved_tracker_slots": reserve,
+            "candidates": sorted(cands),
+            "trackers_by_ticker": {t: max(1, int(v["trackers"])) for t, v in cands.items()},
+            "in_scan": in_scan,
+            "not_discovered": not_disc,
+            "excluded_capped": excluded,
+            "polled": polled,
+            "skipped_backoff": unpolled[:n_backoff],
+            "skipped_limit": unpolled[n_backoff:],
+        })
+    return [by_ticker[t] for t in polled]
 
 
 class PaperTradingEngineV2:
@@ -803,6 +894,41 @@ class PaperTradingEngineV2:
         self.cycle_num = 0
         self._last_reject_log: Dict[Tuple[str, str, str], float] = {}
         self._last_snapshot_ts: float = 0.0
+
+    def _track_uncapped_signal(
+        self, strat: StrategyConfigV2, m: dict, ticker: str, ev_ticker: str, station_code: str, side: str,
+        price: float, book: OrderBookSnapshot, latest_tr_ts: float, fair_side: float,
+    ) -> Dict[str, str]:
+        """{uncapped account_id: tracker_id}. Failures are logged and never affect the cycle."""
+        out: Dict[str, str] = {}
+        for uaid in UNCAPPED_ACCOUNT_IDS:
+            try:
+                tid, _ = self.broker.track_uncapped_signal(
+                    account_id=uaid,
+                    strategy=strat,
+                    ticker=ticker,
+                    event_ticker=ev_ticker,
+                    station_code=station_code,
+                    side=side,
+                    price=price,
+                    book=book,
+                    last_trade_ts_seen=latest_tr_ts,
+                    fair_prob=fair_side,
+                    close_time=m.get("close_time") or m.get("expected_expiration_time"),
+                    max_price=min(strat.price_max, fair_side - 0.01) if strat.order_type == "taker" else None,
+                )
+                out[uaid] = tid
+            except Exception as e:
+                log.warning("uncapped tracker failed for %s %s: %s", ticker, strat.strategy_id, e)
+        return out
+
+    def _mark_unfunded(self, trackers: Dict[str, str], aid: str, reason: str) -> None:
+        tid = trackers.get(aid)
+        if tid and is_uncapped_account(aid):
+            try:
+                self.broker.mark_tracker_unfunded(tid, reason)
+            except Exception as e:
+                log.warning("uncapped tracker unfunded mark failed (%s): %s", tid, e)
 
     def _should_log_rejection(self, strategy_id: str, ticker: str, reason: str) -> bool:
         key = (strategy_id, ticker, reason)
@@ -908,10 +1034,85 @@ class PaperTradingEngineV2:
                     continue
         return book, trades
 
+    def recent_429s(self) -> List[int]:
+        """hits_429 of the most recent cycles (newest first) within MAINT_BACKOFF_WINDOW_MIN (persisted)."""
+        since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=MAINT_BACKOFF_WINDOW_MIN)).isoformat()
+        try:
+            return [int(r[0] or 0) for r in self.broker.conn.execute(
+                "SELECT hits_429 FROM engine_health WHERE ts_utc >= ? ORDER BY ts_utc DESC LIMIT 3", (since,)
+            )]
+        except Exception:
+            return []
+
+    def reconcile_tracker_settlements(self, requested: set) -> dict:
+        """Settle HYPOTHETICAL trackers on tickers with no real open order/position.
+
+        Only tickers whose persisted close time has passed (or is unknown, legacy rows) are considered.
+        A yes/no result already in the DB (settled positions / other trackers) is reused without any
+        request. The rest are checked in TRACKER_SETTLE_BATCHES_PER_CYCLE batched
+        GET /markets?tickers=T1,T2,... requests of up to TRACKER_SETTLE_BATCH_SIZE tickers,
+        least-recently-checked first, each ticker re-checked at most every TRACKER_SETTLE_RECHECK_SEC,
+        never a ticker already requested this cycle. A failed batch or an omitted ticker stays pending
+        (it rotates via the recheck timestamp). Writes uncapped_trackers only.
+        """
+        now = utc_now_iso()
+        recheck_before = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=TRACKER_SETTLE_RECHECK_SEC)).isoformat()
+        recent = self.recent_429s()
+        _, level = maint_budget(recent)
+        size = max(1, int(TRACKER_SETTLE_BATCH_SIZE))
+        cap = size * max(1, int(TRACKER_SETTLE_BATCHES_PER_CYCLE))
+        stats = {"ts_utc": now, "cycle_num": self.cycle_num, "pending_tickers": 0, "reused_db": 0,
+                 "polled": 0, "requests": 0, "failed_requests": 0, "missing": 0, "settled_tickers": 0,
+                 "deferred": 0, "poll_cap": cap, "batch_size": size, "backoff_level": level,
+                 "recent_429": recent}
+        cands = self.broker.tracker_settlement_candidates(now, exclude=requested)
+        stats["pending_tickers"] = len(cands)
+        to_poll: List[str] = []
+        for c in cands:
+            t = c["ticker"]
+            res = self.broker.db_settlement_result(t)
+            if res:
+                if self.broker._run_hypothetical("settlement", self.broker.settle_trackers, t, res) is not None:
+                    stats["reused_db"] += 1
+                    stats["settled_tickers"] += 1
+                continue
+            if c["last_checked_utc"] and c["last_checked_utc"] > recheck_before:
+                continue
+            if t in requested or t in to_poll:
+                continue
+            if len(to_poll) >= cap:
+                stats["deferred"] += 1
+                continue
+            to_poll.append(t)
+        for k in range(0, len(to_poll), size):
+            chunk = to_poll[k:k + size]
+            requested.update(chunk)
+            stats["polled"] += len(chunk)
+            stats["requests"] += 1
+            self.broker.note_tracker_settle_check(chunk, now)  # before the GET: failures rotate too
+            data = self.api.get("/markets", params={"tickers": ",".join(chunk), "limit": len(chunk)})
+            if not data or not isinstance(data.get("markets"), list):
+                stats["failed_requests"] += 1
+                continue
+            by_t = {m.get("ticker"): m for m in data["markets"] if isinstance(m, dict)}
+            for t in chunk:
+                m = by_t.get(t)
+                if m is None:
+                    stats["missing"] += 1
+                    continue
+                result = (m.get("result") or "").lower().strip()
+                if result not in ("yes", "no"):
+                    continue
+                n = self.broker._run_hypothetical("settlement", self.broker.settle_trackers, t, result)
+                if n:
+                    stats["settled_tickers"] += 1
+                    log.info("SETTLED v2 uncapped trackers %s -> %s (%d hypothetical trackers)", t, result.upper(), n)
+        self.broker.set_tracker_meta(SETTLE_META_KEY, stats)
+        return stats
+
     def reconcile_settlements(self) -> int:
         active_tickers = self.broker.get_active_tickers()
-        if not active_tickers:
-            return 0
+        requested: set = set(active_tickers)
         settled_total = 0
         for ticker in active_tickers:
             data = self.api.get(f"/markets/{ticker}")
@@ -926,6 +1127,12 @@ class PaperTradingEngineV2:
                     if n > 0:
                         log.info("SETTLED v2 %s -> %s (%d positions settled)", ticker, result.upper(), n)
                         settled_total += n
+        # KW-29b: tracker-only tickers (hypothetical; never affects the real settlement count above).
+        if UNCAPPED_ACCOUNT_IDS:
+            try:
+                self.reconcile_tracker_settlements(requested)
+            except Exception as e:
+                log.warning("uncapped tracker settlement reconcile failed: %s", e)
         return settled_total
 
     def run_cycle(self) -> dict:
@@ -940,7 +1147,22 @@ class PaperTradingEngineV2:
         station_dates = [(m["_station"].code, m["_target_date"]) for m in markets]
         stale_stations = self.weather.refresh_if_due(station_dates, force=(self.cycle_num == 1))
 
-        scan_markets, maint_markets = select_scan_markets(self.broker, markets)
+        # KW-29b: persist close times on trackers, stop accumulation on closed markets, and size the
+        # extra uncapped maintenance polling by recent 429s (the normal scan is unaffected).
+        maint_plan: dict = {}
+        maint_limit = MAX_UNCAPPED_MAINT_MARKETS
+        if UNCAPPED_ACCOUNT_IDS:
+            try:
+                self.broker.update_tracker_close_times(
+                    {m["ticker"]: (m.get("close_time") or m.get("expected_expiration_time")) for m in markets}
+                )
+                self.broker.end_closed_trackers()
+            except Exception as e:
+                log.warning("uncapped tracker close-time maintenance failed: %s", e)
+            recent = self.recent_429s()
+            maint_limit, level = maint_budget(recent, self.api.hits_429 - hits_429_before)
+            maint_plan.update({"backoff_level": level, "recent_429": recent})
+        scan_markets, maint_markets = select_scan_markets(self.broker, markets, maint_limit, maint_plan)
 
         books: Dict[str, OrderBookSnapshot] = {}
         trades_map: Dict[str, List[TradePrint]] = {}
@@ -954,6 +1176,14 @@ class PaperTradingEngineV2:
                 if bk is not None:
                     books[t] = bk
                 trades_map[t] = trs
+
+        if UNCAPPED_ACCOUNT_IDS:
+            try:
+                self.broker.record_maint_cycle(
+                    self.cycle_num, maint_plan, {m["ticker"]: m["ticker"] in books for m in maint_markets}
+                )
+            except Exception as e:
+                log.warning("uncapped maintenance stats failed: %s", e)
 
         opps_found = 0
         orders_placed = 0
@@ -1054,8 +1284,14 @@ class PaperTradingEngineV2:
                         continue
 
                     opps_found += 1
+                    # KW-29b: track unlimited-cash capacity for EVERY valid signal, independent of funding,
+                    # before any account acts (hypothetical; no cash/orders/decisions touched).
+                    trackers = self._track_uncapped_signal(
+                        strat, m, ticker, ev_ticker, st.code, side, price, book, latest_tr_ts, fair_side
+                    )
                     for aid in PAPER_ACCOUNTS_V2:
                         if self.broker.has_active_order_or_position_any_strategy(aid, ticker):
+                            self._mark_unfunded(trackers, aid, "TICKER_ALREADY_ACTIVE")
                             continue
 
                         if strat.order_type == "maker":
@@ -1077,6 +1313,7 @@ class PaperTradingEngineV2:
                             queue_ahead=q_ahead,
                         )
                         if cap_rej is not None or qty <= 0:
+                            self._mark_unfunded(trackers, aid, cap_rej or "ZERO_QTY")
                             if self._should_log_rejection(f"{strat.strategy_id}:{aid}", ticker, cap_rej or "ZERO_QTY"):
                                 self.broker.log_decision(
                                     cycle_num=self.cycle_num,
@@ -1143,6 +1380,8 @@ class PaperTradingEngineV2:
                                 weather_note=note or weather_note,
                                 subtag=subtag,
                             )
+                            if not (oid and filled_q > 0):
+                                self._mark_unfunded(trackers, aid, "TAKER_NOT_FILLED")
                             if oid and filled_q > 0:
                                 orders_placed += 1
                                 fills_count += 1
