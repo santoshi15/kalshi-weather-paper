@@ -351,9 +351,11 @@ PAPER_ACCOUNTS_V2: Dict[str, AccountConfigV2] = {
     # drawdown halt. The numeric cap fields below are therefore NOT used for this account;
     # they are set to non-binding values for clarity only. See
     # PaperBrokerV2._compute_order_qty_uncapped for the exact sizing rule.
+    # KW-31: sized as an EVEN SPLIT: each bet = current equity / UNCAPPED_EVEN_SPLIT_DIVISOR (limited
+    # by available cash). Account id kept; only the display label changed.
     "acct_v2_2500_uncapped": AccountConfigV2(
         account_id="acct_v2_2500_uncapped",
-        label="v2.1 $2,500 Uncapped",
+        label="v2.1 $2,500 Even split (1/12)",
         starting_equity=2500.0,
         sizing_mode="v2_uncapped",
         max_equity_pct_per_trade=1.0,
@@ -367,6 +369,10 @@ PAPER_ACCOUNTS_V2: Dict[str, AccountConfigV2] = {
 }
 
 UNCAPPED_SIZING_MODE = "v2_uncapped"
+
+# KW-31 even-split sizing for the uncapped account: dollar size per bet = current equity / 12.
+# 12 = peak number of simultaneously open FILLED positions measured on acct_v2_2500 since Dec 28.
+UNCAPPED_EVEN_SPLIT_DIVISOR = 12
 UNCAPPED_ACCOUNT_IDS = tuple(
     aid for aid, cfg in PAPER_ACCOUNTS_V2.items() if cfg.sizing_mode == UNCAPPED_SIZING_MODE
 )

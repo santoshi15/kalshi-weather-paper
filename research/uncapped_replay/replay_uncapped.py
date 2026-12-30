@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""KW-30: HYPOTHETICAL replay of the Weather v2.1 $2,500 account (acct_v2_2500) maker orders as if they had
-been sized by available cash ("uncapped"), limited only by real public trade-tape liquidity.
+"""KW-30/KW-31: HYPOTHETICAL replay of the Weather v2.1 $2,500 account (acct_v2_2500) maker orders resized
+(KW-31 headline: even split, equity / 12 per bet; comparisons: equity / 21 and the KW-30 all-available-cash
+"all-in" rule), limited by real public trade-tape liquidity.
 
 Paper research only. Reads a COPY of the v2 paper DB read-only, fetches public Kalshi trades/markets (cached
 raw under --cache-dir for reproducibility) and writes one static JSON (replay_uncapped.json). It never writes
@@ -43,6 +44,9 @@ ACCOUNT_ID = "acct_v2_2500"
 START_EQUITY = 2500.0
 MIN_QTY = 5  # strategy min_qty (all v2.1 strategies) - kept by the live uncapped account
 CUTOFF_UTC = "2026-12-30T22:15:39+00:00"  # first cycle of the live acct_v2_2500_uncapped session
+EVEN_SPLIT_DIVISORS = (12, 21)  # KW-31: 12 = live rule (headline), 21 = comparison
+HEADLINE_DIVISOR = 12
+STRESS_PRICE = 0.98
 API = "https://api.elections.kalshi.com/trade-api/v2"
 EPS = 1e-4
 INF = float("inf")
@@ -184,11 +188,22 @@ class SeqResult:
 
 def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: Dict[str, Market],
                    cutoff: float, variant: str = "extended", start_equity: float = START_EQUITY,
-                   min_qty: int = MIN_QTY) -> SeqResult:
-    """One $2,500 account; every new order uses 100% of available (unreserved) cash. Discrete-event sim."""
+                   min_qty: int = MIN_QTY, divisor: Optional[int] = None) -> SeqResult:
+    """One $2,500 account, discrete-event sim.
+
+    divisor=None (KW-30 "all-in"): every new order uses 100% of available (unreserved) cash.
+    divisor=k (KW-31 even split): size = min(equity / k, available cash) with equity = cash + reserved +
+    locked marked at cost at the placement time; qty = floor(size / limit).
+
+    At-risk peaks are measured after every event (placement, fill, window end, settlement):
+      filled cost at risk = sum of cost of filled, unsettled positions (= locked);
+      total exposure      = filled cost at risk + cash reserved by resting orders.
+    """
     orders = sorted(orders, key=lambda o: (o.created, o.order_id))
     cash, reserved, locked, realized = float(start_equity), 0.0, 0.0, 0.0
     min_equity, min_equity_ts = start_equity, None
+    peak_locked = dict(usd=0.0, utc=None, positions=0, equity=start_equity)
+    peak_exposure = dict(usd=0.0, utc=None, positions=0, resting_orders=0, filled_cost=0.0, reserved=0.0)
     events: List[tuple] = []  # (ts, prio, seq, kind, payload)  prio: fill 0 < end 1 < settle 2
     seq = 0
     active_ticker: Dict[str, int] = {}  # ticker -> count of live orders + open positions
@@ -206,6 +221,13 @@ def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: 
         eq = cash + reserved + locked
         if eq < min_equity - 1e-9:
             min_equity, min_equity_ts = eq, cur_t
+        n_pos = sum(1 for st in pos.values() if st["qty"] > 0 and not st.get("settled"))
+        n_rest = sum(1 for st in pos.values() if st["rem"] > 0)
+        if locked > peak_locked["usd"] + 1e-9:
+            peak_locked.update(usd=locked, utc=cur_t, positions=n_pos, equity=eq)
+        if locked + reserved > peak_exposure["usd"] + 1e-9:
+            peak_exposure.update(usd=locked + reserved, utc=cur_t, positions=n_pos, resting_orders=n_rest,
+                                 filled_cost=locked, reserved=reserved)
 
     def drain(until: float):
         nonlocal cash, reserved, locked, realized, cur_t, peak_pos_cost, peak_pos_order
@@ -237,6 +259,7 @@ def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: 
                 pnl = payout - st["cost"]
                 realized += pnl
                 row.update(settled_utc=iso(t), payout=r2(payout), pnl=r2(pnl), outcome="won" if pnl >= 0 else "lost")
+                st["settled"] = True
                 active_ticker[o.ticker] -= 1
             cash, reserved, locked = round(cash, 6), round(reserved, 6), round(locked, 6)
             assert cash >= -1e-6, "cash went negative"
@@ -254,9 +277,21 @@ def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: 
             row["action"] = "skip_ticker_active"
             counts["skip_ticker_active"] += 1
             continue
-        qty = int(math.floor(cash / o.limit)) if o.limit > 0 else 0
-        while qty > 0 and round(qty * o.limit, 6) > cash:
-            qty -= 1
+        equity_now = cash + reserved + locked
+        if divisor is None:
+            budget = cash
+        else:
+            slot = round(equity_now / divisor, 6)
+            budget = min(slot, cash)
+            row.update(equity_at_placement=r2(equity_now), slot_usd=r2(slot))
+        if divisor is None:  # KW-30 formula, unchanged
+            qty = int(math.floor(cash / o.limit)) if o.limit > 0 else 0
+            while qty > 0 and round(qty * o.limit, 6) > cash:
+                qty -= 1
+        else:  # same as broker_v2.max_maker_qty
+            qty = int(math.floor(budget / o.limit + 1e-9)) if o.limit > 0 and budget > 0 else 0
+            while qty > 0 and round(qty * o.limit, 6) > round(budget, 6):
+                qty -= 1
         if qty < min_qty:
             row.update(action="skip_no_cash", cash_at_placement=r2(cash))
             counts["skip_no_cash"] += 1
@@ -270,6 +305,7 @@ def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: 
         fills = simulate_order(o, tapes.get(o.ticker, []), end, qty)
         filled = sum(f for _, f in fills)
         pos[o.order_id] = dict(qty=0, rem=qty, cost=0.0)
+        mark()  # exposure right after the placement reserves cash
         p = dict(order=o, row=row)
         for ft, fq in fills:
             push(ft, 0, "fill", dict(p, qty=fq))
@@ -298,7 +334,8 @@ def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: 
         r.get("order_id") == oid and r.get("outcome") == "pending" for r in rows))
     ending = cash + reserved + locked
     summary = dict(
-        variant=variant, start_equity=start_equity, ending_equity=r2(ending), pnl=r2(realized),
+        variant=variant, sizing=("all_in" if divisor is None else f"equity/{divisor}"), divisor=divisor,
+        start_equity=start_equity, ending_equity=r2(ending), pnl=r2(realized),
         ending_cash=r2(cash), ending_reserved=r2(reserved), ending_locked_at_cost=r2(locked),
         open_positions_cost=r2(open_cost),
         lowest_equity=r2(min_equity), lowest_equity_utc=iso(min_equity_ts),
@@ -306,6 +343,13 @@ def run_sequential(orders: List[Order], tapes: Dict[str, List[Print]], markets: 
         skipped_ticker_active=counts["skip_ticker_active"], filled_fully=counts["full"],
         filled_partly=counts["partial"], filled_none=counts["none"],
         peak_position_cost=r2(peak_pos_cost), peak_position_order=peak_pos_order,
+        peak_filled_cost_at_risk=r2(peak_locked["usd"]), peak_filled_cost_utc=iso(peak_locked["utc"]),
+        peak_filled_positions=peak_locked["positions"], equity_at_peak_filled_cost=r2(peak_locked["equity"]),
+        peak_total_exposure=r2(peak_exposure["usd"]), peak_total_exposure_utc=iso(peak_exposure["utc"]),
+        peak_exposure_positions=peak_exposure["positions"],
+        peak_exposure_resting_orders=peak_exposure["resting_orders"],
+        peak_exposure_filled_cost=r2(peak_exposure["filled_cost"]),
+        peak_exposure_reserved=r2(peak_exposure["reserved"]),
         settled_bets=sum(1 for r in rows if r.get("outcome") in ("won", "lost")),
         settled_won=sum(1 for r in rows if r.get("outcome") == "won"),
         settled_lost=sum(1 for r in rows if r.get("outcome") == "lost"),
@@ -586,6 +630,10 @@ def build_report(orders, tapes, markets, cutoff) -> dict:
                and markets[o.ticker].settled_at is not None and markets[o.ticker].settled_at <= cutoff]
     seq_win = run_sequential(winners, tapes, markets, cutoff, "extended")
     val = run_validation(orders, tapes, markets, cutoff)
+    # KW-31 even split: size = min(equity / divisor, available cash)
+    even = {d: {v: run_sequential(orders, tapes, markets, cutoff, v, divisor=d)
+                for v in ("extended", "conservative")} for d in EVEN_SPLIT_DIVISORS}
+    head = even[HEADLINE_DIVISOR]["extended"].summary
 
     settled_filled = [o for o in orders if o.status == "filled" and markets[o.ticker].settled_at is not None
                       and markets[o.ticker].settled_at <= cutoff and markets[o.ticker].result in ("yes", "no")]
@@ -598,6 +646,43 @@ def build_report(orders, tapes, markets, cutoff) -> dict:
                   peak_position_loss=peak, balance_after_peak_position_loss=r2(E - peak),
                   equal_size_wins_to_offset_one_loss=(round(med / (1 - med), 1) if med and med < 1 else None))
 
+    def slot_loss(eq: float, divisor: int, price: float = STRESS_PRICE) -> dict:
+        slot = eq / divisor
+        q = int(math.floor(slot / price + 1e-9))
+        while q > 0 and round(q * price, 6) > round(slot, 6):
+            q -= 1
+        return dict(equity=r2(eq), slot_usd=r2(slot), contracts=q, loss=r2(q * price), balance_after=r2(eq - q * price))
+
+    def all_lose(sm: dict) -> dict:
+        peak = sm["peak_filled_cost_at_risk"]
+        return dict(
+            loss=peak, when_utc=sm["peak_filled_cost_utc"], positions=sm["peak_filled_positions"],
+            equity_at_that_moment=sm["equity_at_peak_filled_cost"],
+            balance_at_that_moment_after_loss=r2(sm["equity_at_peak_filled_cost"] - peak),
+            ending_equity=sm["ending_equity"], ending_balance_if_applied=r2(sm["ending_equity"] - peak),
+            peak_total_exposure_incl_resting=sm["peak_total_exposure"],
+            peak_total_exposure_utc=sm["peak_total_exposure_utc"])
+
+    stress_even = dict(
+        price=STRESS_PRICE,
+        definitions=dict(
+            full_slot_loss="one bet of a full even-split slot (equity / divisor) bought at 98c that settles at $0: "
+                           "loss = floor(slot / 0.98) * 0.98",
+            all_positions_lose="every FILLED, unsettled position open at the busiest moment of the replay "
+                               "(peak total filled cost at risk, measured after every event, marked at cost) "
+                               "loses together: loss = that total cost. Resting-order reservations are not lost "
+                               "(they are released). ending_balance_if_applied = replay ending equity - that loss; "
+                               "balance_at_that_moment_after_loss = equity at that moment - that loss.",
+        ),
+        full_slot_loss={f"1/{d}": dict(at_start=slot_loss(START_EQUITY, d),
+                                       at_ending_extended=slot_loss(even[d]["extended"].summary["ending_equity"], d))
+                        for d in EVEN_SPLIT_DIVISORS},
+        all_positions_lose={f"1/{d}_{v}": all_lose(even[d][v].summary)
+                            for d in EVEN_SPLIT_DIVISORS for v in ("extended", "conservative")}
+        | {f"all_in_{v}": all_lose(sm) for v, sm in (("extended", seq_ext.summary),
+                                                     ("conservative", seq_con.summary))},
+    )
+
     def strip(d):
         return {k: v for k, v in d.items() if k != "rows"}
 
@@ -605,7 +690,7 @@ def build_report(orders, tapes, markets, cutoff) -> dict:
     for o in orders:
         status_counts[o.status] = status_counts.get(o.status, 0) + 1
     return dict(
-        schema="kw30.replay_uncapped.v1",
+        schema="kw31.replay_uncapped.v2",
         label="Replay since Dec 28",
         hypothetical=True,
         generated_utc=iso(time.time()),
@@ -616,18 +701,29 @@ def build_report(orders, tapes, markets, cutoff) -> dict:
         min_qty=MIN_QTY,
         orders=dict(total=len(orders), by_status=status_counts, taker=0),
         headline=dict(
-            replay_pnl=seq_ext.summary["pnl"], replay_ending_equity=E,
-            replay_pnl_conservative=seq_con.summary["pnl"],
+            basis=f"even split equity/{HEADLINE_DIVISOR}, extended window",
+            divisor=HEADLINE_DIVISOR,
+            replay_pnl=head["pnl"], replay_ending_equity=head["ending_equity"],
+            replay_pnl_conservative=even[HEADLINE_DIVISOR]["conservative"].summary["pnl"],
+            all_in_pnl=seq_ext.summary["pnl"], all_in_ending_equity=E,
+            all_in_pnl_conservative=seq_con.summary["pnl"],
             independent_settled_pnl=ind_ext["pnl"], unlimited_dedup_pnl=unl_ext["all_dedup"]["pnl"],
-            replay_plus_live_formula="2500 + replay_pnl + (live uncapped equity - 2500); not compounded",
+            replay_plus_live_formula=(f"2500 + replay_pnl (equity/{HEADLINE_DIVISOR} extended) + "
+                                      "(live even-split equity - 2500); not compounded"),
         ),
         validation=strip(val) | dict(mismatch_rows=val["mismatches"]),
         sequential=dict(extended=seq_ext.summary, conservative=seq_con.summary,
                         winners_only_extended=seq_win.summary),
+        # KW-31: keys "1/12" (headline) and "1/21" -> {extended, conservative}
+        even_split={f"1/{d}": {v: even[d][v].summary for v in ("extended", "conservative")}
+                    for d in EVEN_SPLIT_DIVISORS},
         independent=dict(extended=strip(ind_ext), conservative=strip(ind_con)),
         unlimited=dict(extended=strip(unl_ext), conservative=strip(unl_con)),
         stress=stress,
-        bets=dict(sequential=seq_ext.rows, independent=ind_ext["rows"], unlimited=unl_ext["rows"],
+        stress_even_split=stress_even,
+        bets=dict(sequential=seq_ext.rows,
+                  even_split={f"1/{d}": {v: even[d][v].rows for v in ("extended", "conservative")}
+                              for d in EVEN_SPLIT_DIVISORS}, independent=ind_ext["rows"], unlimited=unl_ext["rows"],
                   validation=val["rows"]),
         markets={t: dict(status=m.status, result=m.result, close_time=iso(m.close_time),
                          settled_at=iso(m.settled_at), settled_source=m.settled_source)
@@ -647,12 +743,16 @@ def build_report(orders, tapes, markets, cutoff) -> dict:
             "Sequential: one $2,500 account, each new order sized floor(available cash / limit), min 5 "
             "contracts, one active order/position per ticker, resting cash reserved and released at window end, "
             "$1 per winning contract at the paper engine's recorded settlement time (else Kalshi settlement_ts).",
+            "Even split (KW-31 headline): same as Sequential, but each new order is sized "
+            "min(equity / divisor, available cash) with equity = cash + reserved + locked at cost at the placement "
+            f"time; qty = floor(size / limit), min 5. Divisor {HEADLINE_DIVISOR} (headline; the live "
+            "acct_v2_2500_uncapped rule) and 21 (comparison). 'All-in' = the KW-30 100%-of-cash rule.",
             "Positions not settled by the cutoff are pending and excluded from replay P&L; no post-cutoff tape "
             "or settlement is used.",
             "Ignores our own market impact: other participants could have reacted to a much larger bid, and "
             "taking more of each print may change later prints.",
-            "Replay + live = $2,500 + replay P&L + live uncapped P&L (live equity - $2,500). Not compounded: "
-            "the live account did not start with the replay's ending balance.",
+            f"Replay + live = $2,500 + equity/{HEADLINE_DIVISOR} replay P&L + live even-split P&L (live equity - "
+            "$2,500). Not compounded: the live account did not start with the replay's ending balance.",
         ],
     )
 

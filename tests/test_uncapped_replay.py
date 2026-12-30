@@ -155,6 +155,66 @@ class SequentialTests(unittest.TestCase):
         self.assertEqual(con.rows[0]["qty_filled"], 25)
 
 
+class EvenSplitTests(unittest.TestCase):
+    """KW-31: size = min(equity / divisor, available cash), equity = cash + reserved + locked at cost."""
+
+    def test_slot_size_and_reservations_count_in_equity(self):
+        # 13 orders resting at once: 12 full slots of 2500/12 (208.33 -> 212 @0.98 = 207.76) then the 13th
+        # gets only the leftover cash (2500 - 12*207.76 = 6.88 -> 7 contracts).
+        orders = [O(f"A{i}", f"X{i}", created=i, updated=500) for i in range(13)]
+        mk = {f"X{i}": M(f"X{i}", settled=900) for i in range(13)}
+        res = R.run_sequential(orders, {}, mk, CUTOFF, divisor=12)
+        rows = {r["order_id"]: r for r in res.rows}
+        for i in range(12):
+            self.assertEqual((rows[f"A{i}"]["qty_wanted"], rows[f"A{i}"]["slot_usd"]), (212, 208.33))
+            self.assertEqual(rows[f"A{i}"]["equity_at_placement"], 2500.0)
+        self.assertEqual(rows["A12"]["qty_wanted"], 7)  # remaining cash, less than a slot
+        self.assertEqual(res.summary["sizing"], "equity/12")
+        self.assertEqual(res.summary["orders_funded"], 13)
+        self.assertAlmostEqual(res.summary["peak_total_exposure"], 12 * 207.76 + 7 * 0.98, places=6)
+        self.assertEqual(res.summary["peak_exposure_resting_orders"], 13)
+        self.assertEqual(res.summary["peak_filled_cost_at_risk"], 0.0)
+
+    def test_below_min_qty_skipped_for_cash(self):
+        orders = [O(f"A{i}", f"X{i}", created=i, updated=500) for i in range(14)]
+        mk = {f"X{i}": M(f"X{i}", settled=900) for i in range(14)}
+        res = R.run_sequential(orders, {}, mk, CUTOFF, divisor=12)
+        rows = {r["order_id"]: r for r in res.rows}
+        self.assertEqual(rows["A13"]["action"], "skip_no_cash")  # 2500 - 12*207.76 - 6.86 = $0.02 left
+        self.assertEqual(res.summary["skipped_no_cash"], 1)
+
+    def test_slot_follows_equity_after_win_and_loss(self):
+        tape = {"W": [P(10, 0.03, 10000, "no")], "L": [P(1010, 0.03, 10000, "no")]}
+        orders = [O("W", "W", created=0, updated=500), O("N1", "Y", created=1000, updated=1001),
+                  O("L", "L", created=1001, updated=1500), O("N2", "Z", created=3000, updated=3001)]
+        mk = {"W": M("W", settled=900), "Y": M("Y", settled=99999), "L": M("L", result="yes", settled=2000),
+              "Z": M("Z", settled=99999)}
+        res = R.run_sequential(orders, tape, mk, CUTOFF, divisor=12)
+        rows = {r["order_id"]: r for r in res.rows}
+        self.assertEqual(rows["W"]["qty_filled"], 212)
+        self.assertAlmostEqual(rows["N1"]["equity_at_placement"], 2500 + 212 * 0.02, places=6)  # 2504.24
+        self.assertEqual(rows["N1"]["qty_wanted"], int(2504.24 / 12 / 0.98))
+        lost = rows["L"]["qty_filled"] * 0.98
+        self.assertAlmostEqual(rows["N2"]["equity_at_placement"], 2504.24 - lost, places=6)
+        self.assertEqual(res.summary["lowest_equity"], round(2504.24 - lost, 2))
+        self.assertEqual(res.summary["peak_position_cost"], round(rows["L"]["qty_filled"] * 0.98, 2))
+
+    def test_peak_filled_cost_counts_concurrent_positions(self):
+        tape = {"X": [P(10, 0.03, 1000, "no")], "Y": [P(20, 0.03, 1000, "no")]}
+        orders = [O("A", "X", created=0, updated=500), O("B", "Y", created=5, updated=500)]
+        mk = {"X": M("X", settled=900), "Y": M("Y", settled=950)}
+        res = R.run_sequential(orders, tape, mk, CUTOFF, divisor=12)
+        s = res.summary
+        self.assertAlmostEqual(s["peak_filled_cost_at_risk"], 2 * 207.76, places=6)
+        self.assertEqual((s["peak_filled_positions"], s["peak_filled_cost_utc"]), (2, R.iso(T0 + 20)))
+        self.assertEqual(s["equity_at_peak_filled_cost"], 2500.0)
+
+    def test_all_in_default_unchanged(self):
+        orders = [O("A", "X", created=0, updated=500)]
+        a = R.run_sequential(orders, {}, {"X": M("X", settled=900)}, CUTOFF)
+        self.assertEqual((a.rows[0]["qty_wanted"], a.summary["sizing"]), (2551, "all_in"))
+
+
 class UnlimitedTests(unittest.TestCase):
     def test_no_double_count_overlap(self):
         # two orders on the same ticker live at the same time: a 100-lot print can be claimed only once

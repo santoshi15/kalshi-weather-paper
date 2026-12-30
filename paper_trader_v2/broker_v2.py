@@ -17,6 +17,10 @@ enforcing all validated v2.0 upgrades:
 KW-29 UNCAPPED account (acct_v2_2500_uncapped, sizing_mode="v2_uncapped"):
 - Same signals, gates and cancels as the capped accounts; all portfolio caps and the daily
   drawdown halt are bypassed (see _compute_order_qty_uncapped for the exact sizing rule).
+- KW-31: sized as an EVEN SPLIT: each bet = current equity / UNCAPPED_EVEN_SPLIT_DIVISOR (12), limited
+  by available cash (label "v2.1 $2,500 Even split (1/12)"). Resting orders placed under the old
+  all-available-cash rule are canceled once at startup (EVEN_SPLIT_RESIZE_CANCEL; see
+  _migrate_even_split_resize).
 - Fills use the identical base-class FIFO queue/trade-tape logic (process_fifo_trades).
 - Per-SIGNAL "unlimited-cash liquidity capacity" is tracked in uncapped_trackers for every valid
   signal, funded (a real uncapped order was placed and linked) or unfunded (no cash, ticker already
@@ -47,6 +51,7 @@ from paper_trader_v2.stations_v2 import get_station_region_v2
 from paper_trader_v2.strategies_v2_frozen import (
     FROZEN_STRATEGIES_V2,
     PAPER_ACCOUNTS_V2,
+    UNCAPPED_EVEN_SPLIT_DIVISOR,
     AccountConfigV2,
     StrategyConfigV2,
     is_uncapped_account,
@@ -128,6 +133,9 @@ UNCAPPED_TRACKER_COLUMNS: List[Tuple[str, str]] = [
     ("maint_skip_count", "INTEGER NOT NULL DEFAULT 0"),
     ("maint_fail_count", "INTEGER NOT NULL DEFAULT 0"),
     ("source", "TEXT NOT NULL DEFAULT 'signal'"),
+    # KW-31: sizing rule of the linked REAL order (NULL = placed under the old all-cash rule or unfunded).
+    ("real_sizing_divisor", "INTEGER"),
+    ("real_sizing_slot_usd", "REAL"),
     ("created_utc", "TEXT NOT NULL"),
     ("updated_utc", "TEXT NOT NULL"),
 ]
@@ -161,6 +169,8 @@ CREATE INDEX IF NOT EXISTS idx_unc_trk_real_order ON uncapped_trackers(real_orde
 CREATE INDEX IF NOT EXISTS idx_unc_trk_unsettled ON uncapped_trackers(settlement_result, ticker);
 """
 
+EVEN_SPLIT_MIGRATION_KEY = "even_split_resize_v1"
+EVEN_SPLIT_RESIZE_CANCEL_REASON = "EVEN_SPLIT_RESIZE_CANCEL (order placed under previous all-cash rule)"
 MAINT_META_KEY = "maint_latest"
 MAINT_CUM_KEY = "maint_cumulative"
 SETTLE_META_KEY = "settle_latest"
@@ -210,6 +220,27 @@ def fifo_fill_for_print(
         excess = tr.count - q_ahead
         return int(min(qty_rem, math.floor(excess))), 0.0
     return 0, q_ahead
+
+
+def max_maker_qty(budget: float, price: float) -> int:
+    """Largest q with round(q * price, 6) <= budget (notional as stored never exceeds the budget)."""
+    if budget <= 0.0 or price <= 0.0:
+        return 0
+    q = int(math.floor(budget / price + 1e-9))
+    while q > 0 and round(q * price, 6) > round(budget, 6):
+        q -= 1
+    return q
+
+
+def max_taker_qty(budget: float, price: float) -> int:
+    """Largest q with q * price + exact kalshi_taker_fee(q, price) <= budget (single-price estimate)."""
+    if budget <= 0.0 or price <= 0.0:
+        return 0
+    per_c = price + 0.07 * price * (1.0 - price)
+    q = int(math.floor(budget / per_c)) + 1
+    while q > 0 and q * price + kalshi_taker_fee(q, price) > budget + 1e-9:
+        q -= 1
+    return q
 
 
 def taker_sweep(levels: List[Tuple[float, float]], qty: int) -> List[Tuple[float, int]]:
@@ -389,6 +420,79 @@ class PaperBrokerV2(PaperBroker):
                     ),
                 )
         self.conn.commit()
+        self._sync_uncapped_labels()
+        self._migrate_even_split_resize()
+
+    def _sync_uncapped_labels(self) -> int:
+        """KW-31: idempotently set the display label of EXISTING uncapped accounts (e.g. the Neon-restored
+        "v2.1 $2,500 Uncapped" row) to the config label. Touches ONLY accounts.label: no balances, no
+        updated_utc, no history."""
+        n = 0
+        for aid, cfg in PAPER_ACCOUNTS_V2.items():
+            if cfg.sizing_mode != "v2_uncapped":
+                continue
+            cur = self.conn.execute(
+                "UPDATE accounts SET label = ? WHERE account_id = ? AND label IS NOT ?",
+                (cfg.label, aid, cfg.label),
+            )
+            n += cur.rowcount or 0
+        if n:
+            self.conn.commit()
+            log.info("KW-31: updated label of %d uncapped account(s)", n)
+        return n
+
+    def _migrate_even_split_resize(self) -> dict:
+        """KW-31 one-time startup migration (idempotent).
+
+        Resting uncapped maker orders placed under the previous all-available-cash rule are canceled through
+        the NORMAL cancel path (cancel_order: releases the reserved cash, ends the linked shadow) with reason
+        EVEN_SPLIT_RESIZE_CANCEL. A partially filled order loses only its unfilled remainder (base
+        cancel_order -> 'canceled_partial'); its fills and open position are never touched.
+
+        Old vs new orders are distinguished durably two ways: (1) a migration flag stored in
+        uncapped_tracker_meta (part of the SQLite DB that is backed up/restored), written once the migration
+        has run, after which this never cancels anything again; (2) even-split orders link to a tracker with
+        real_sizing_divisor set, and such orders are never selected even if the flag were missing.
+        """
+        if self.conn.execute(
+            "SELECT 1 FROM uncapped_tracker_meta WHERE key = ?", (EVEN_SPLIT_MIGRATION_KEY,)
+        ).fetchone():
+            return {"already_done": True, **(self.get_tracker_meta(EVEN_SPLIT_MIGRATION_KEY) or {})}
+        unc = tuple(a for a in PAPER_ACCOUNTS_V2 if is_uncapped_account(a))
+        rows = []
+        if unc:
+            ph = ",".join("?" for _ in unc)
+            rows = self.conn.execute(
+                f"""
+                SELECT o.order_id, o.account_id, o.ticker, o.qty_filled, o.qty_remaining, o.capital_reserved,
+                       o.status
+                FROM orders o
+                WHERE o.account_id IN ({ph}) AND o.order_type = 'maker' AND o.status IN ('open', 'partial')
+                  AND NOT EXISTS (SELECT 1 FROM uncapped_trackers t
+                                  WHERE t.real_order_id = o.order_id AND t.real_sizing_divisor IS NOT NULL)
+                ORDER BY o.created_utc ASC
+                """,
+                unc,
+            ).fetchall()
+        canceled, partial, released = [], [], 0.0
+        for r in rows:
+            reserved = float(r["capital_reserved"] or 0.0)
+            if self.cancel_order(r["order_id"], EVEN_SPLIT_RESIZE_CANCEL_REASON):
+                released += reserved
+                (partial if int(r["qty_filled"] or 0) > 0 else canceled).append(r["order_id"])
+                log.warning(
+                    "KW-31: %s %s on %s (filled=%s, released $%.2f)", EVEN_SPLIT_RESIZE_CANCEL_REASON,
+                    r["order_id"], r["ticker"], r["qty_filled"], reserved,
+                )
+        info = {
+            "divisor": UNCAPPED_EVEN_SPLIT_DIVISOR,
+            "done_utc": utc_now_iso(),
+            "canceled_unfilled": canceled,
+            "canceled_partial_remainder": partial,
+            "released_usd": round(released, 6),
+        }
+        self.set_tracker_meta(EVEN_SPLIT_MIGRATION_KEY, info)
+        return {"already_done": False, **info}
 
     def _update_equity_metrics(self, account_id: str) -> None:
         acct = self.get_account(account_id)
@@ -605,16 +709,19 @@ class PaperBrokerV2(PaperBroker):
         >=85c high-price cap, strategy per_position_cap_usd, global/strategy region caps,
         max_positions_per_region, global/strategy event caps.
 
-        SIZING RULE:
-          Maker: qty = floor(cash_available / limit_price). No depth-based cap at placement: displayed
-                 bid depth at/above our price is the queue AHEAD of us, not fillable volume. Actual fills
-                 are bounded later by the real trade tape through the FIFO queue (process_fifo_trades).
-          Taker: qty = min(max q with q*price + kalshi_taker_fee(q, price) <= cash_available,
+        SIZING RULE (KW-31 even split; supersedes the KW-29 all-available-cash rule):
+          slot   = current account equity / UNCAPPED_EVEN_SPLIT_DIVISOR (12), recomputed from
+                   self.account_equity (cash + reserved + locked, at cost) at every placement.
+          budget = min(slot, cash_available)  (a partial slot uses whatever cash is left).
+          Maker: qty = floor(budget / limit_price). No depth-based cap at placement: displayed bid depth
+                 at/above our price is the queue AHEAD of us, not fillable volume. Actual fills are
+                 bounded later by the real trade tape through the FIFO queue (process_fifo_trades).
+          Taker: qty = min(max q with q*price + kalshi_taker_fee(q, price) <= budget,
                            floor(displayed ask depth at or below max_price)).
-                 place_taker_order then trims further if the real multi-level sweep (+fee) would
-                 exceed cash, so cash_available can never go negative.
+                 place_taker_order trims further so the real multi-level sweep notional + exact fee
+                 never exceeds the slot or cash_available (no negative cash).
           Both:  qty < strategy.min_qty -> rejected. Cash for resting makers is reserved exactly as for
-                 capped accounts; a single order consuming all cash is legitimate.
+                 capped accounts.
         """
         account_id = acct["account_id"]
         if self.has_active_order_or_position_any_strategy(account_id, ticker):
@@ -625,30 +732,30 @@ class PaperBrokerV2(PaperBroker):
             if strategy.max_queue_ahead is not None and queue_ahead > strategy.max_queue_ahead:
                 return 0, "QUEUE_AHEAD_GT_1500"
 
-        cash = round(float(acct["cash_available"]), 6)
+        slot, cash = self.uncapped_slot_usd(acct)
+        budget = min(slot, cash)
         p = round(float(price), 4)
-        if p <= 0.0 or cash <= 0.0:
+        if p <= 0.0 or budget <= 0.0:
             return 0, "INSUFFICIENT_CASH"
 
         if strategy.order_type == "maker":
-            qty = int(math.floor(cash / p))
-            # guard float edge cases: notional (rounded as stored) must never exceed cash
-            while qty > 0 and round(qty * p, 6) > cash:
-                qty -= 1
-            cash_qty = qty
+            qty = max_maker_qty(budget, p)
         else:
-            per_c = p + 0.07 * p * (1.0 - p)
-            qty = int(math.floor(cash / per_c)) if per_c > 0 else 0
-            while qty > 0 and qty * p + kalshi_taker_fee(qty, p) > cash:
-                qty -= 1
-            cash_qty = qty
+            qty = max_taker_qty(budget, p)
             qty = min(qty, int(math.floor(max(0.0, visible_liquidity_qty))))
+        budget_qty = qty if strategy.order_type == "maker" else max_taker_qty(budget, p)
 
         if qty < strategy.min_qty:
-            if cash_qty < strategy.min_qty:
-                return 0, "INSUFFICIENT_CASH"
+            if budget_qty < strategy.min_qty:
+                return 0, ("INSUFFICIENT_CASH" if cash < slot else "EVEN_SPLIT_SLOT_BELOW_MIN_QTY")
             return 0, "INSUFFICIENT_LIQUIDITY_OR_MIN_QTY"
         return qty, None
+
+    def uncapped_slot_usd(self, acct) -> Tuple[float, float]:
+        """(even-split slot USD = equity / UNCAPPED_EVEN_SPLIT_DIVISOR, cash_available), both rounded to 1e-6."""
+        eq = self.account_equity(acct)
+        slot = round(max(0.0, eq) / UNCAPPED_EVEN_SPLIT_DIVISOR, 6)
+        return slot, round(float(acct["cash_available"]), 6)
 
     # --------------------------------------------------------------------------
     # KW-29b UNCAPPED SIGNAL TRACKERS (unlimited-cash liquidity capacity; HYPOTHETICAL ONLY)
@@ -807,7 +914,7 @@ class PaperBrokerV2(PaperBroker):
 
     def _link_maker_order_tracker(
         self, account_id, strategy, ticker, event_ticker, station_code, side, limit_price, qty, order_id,
-        queue_ahead, last_trade_ts_seen, fair_prob, now,
+        queue_ahead, last_trade_ts_seen, fair_prob, now, slot=None,
     ) -> str:
         key = tracker_dedup_key(ticker, side, strategy.strategy_id, limit_price)
         live = self._find_live_tracker(account_id, key, "maker", unlinked_only=True)
@@ -816,10 +923,11 @@ class PaperBrokerV2(PaperBroker):
             self.conn.execute(
                 """
                 UPDATE uncapped_trackers
-                SET funded = 1, real_order_id = ?, real_qty_ordered = ?, funded_utc = ?, updated_utc = ?
+                SET funded = 1, real_order_id = ?, real_qty_ordered = ?, funded_utc = ?, updated_utc = ?,
+                    real_sizing_divisor = ?, real_sizing_slot_usd = ?
                 WHERE tracker_id = ?
                 """,
-                (order_id, qty, now, now, live["tracker_id"]),
+                (order_id, qty, now, now, UNCAPPED_EVEN_SPLIT_DIVISOR, slot, live["tracker_id"]),
             )
             return live["tracker_id"]
         # Shadow starts from the SAME queue position / tape cursor as the real order.
@@ -829,12 +937,13 @@ class PaperBrokerV2(PaperBroker):
             limit_price=limit_price, signal_price=limit_price, dedup_key=key, fair_prob=fair_prob, funded=1,
             real_order_id=order_id, real_qty_ordered=qty, funded_utc=now, queue_ahead_init=queue_ahead,
             displayed_depth_at_placement=queue_ahead, shadow_queue_ahead_rem=queue_ahead,
-            shadow_last_trade_ts=float(last_trade_ts_seen), shadow_active=1, source="order", now=now,
+            shadow_last_trade_ts=float(last_trade_ts_seen), shadow_active=1, source="order",
+            real_sizing_divisor=UNCAPPED_EVEN_SPLIT_DIVISOR, real_sizing_slot_usd=slot, now=now,
         )
 
     def _link_taker_order_tracker(
         self, account_id, strategy, ticker, event_ticker, station_code, side, max_price, levels, order_id,
-        total_filled, total_notional, avg_price, fair_prob, now,
+        total_filled, total_notional, avg_price, fair_prob, now, slot=None,
     ) -> str:
         limit = round(float(max_price), 4)
         key = tracker_dedup_key(ticker, side, strategy.strategy_id, limit)
@@ -848,10 +957,12 @@ class PaperBrokerV2(PaperBroker):
                 """
                 UPDATE uncapped_trackers
                 SET funded = 1, real_order_id = ?, real_qty_ordered = ?, funded_utc = ?, capacity_qty = ?,
-                    capacity_notional = ?, capacity_fee = ?, updated_utc = ?
+                    capacity_notional = ?, capacity_fee = ?, updated_utc = ?,
+                    real_sizing_divisor = ?, real_sizing_slot_usd = ?
                 WHERE tracker_id = ?
                 """,
-                (order_id, total_filled, now, cq, cn, fee, now, live["tracker_id"]),
+                (order_id, total_filled, now, cq, cn, fee, now, UNCAPPED_EVEN_SPLIT_DIVISOR, slot,
+                 live["tracker_id"]),
             )
             return live["tracker_id"]
         cq, cn, fee = self._taker_capacity(self._taker_uncounted_levels(account_id, ticker, side, levels))
@@ -865,7 +976,7 @@ class PaperBrokerV2(PaperBroker):
             real_order_id=order_id, real_qty_ordered=total_filled, funded_utc=now,
             displayed_depth_at_placement=float(sum(a for _, a in levels)), capacity_qty=cq, capacity_notional=cn,
             capacity_fee=fee, shadow_active=0, shadow_end_reason="TAKER_IMMEDIATE", shadow_end_utc=now,
-            source="order", now=now,
+            source="order", real_sizing_divisor=UNCAPPED_EVEN_SPLIT_DIVISOR, real_sizing_slot_usd=slot, now=now,
         )
 
     @staticmethod
@@ -1249,9 +1360,11 @@ class PaperBrokerV2(PaperBroker):
         now = utc_now_iso()
         uncapped = is_uncapped_account(account_id)
         if uncapped:
-            cash = round(float(self.get_account(account_id)["cash_available"]), 6)
+            slot, cash = self.uncapped_slot_usd(self.get_account(account_id))
             if qty <= 0 or notional > cash:
                 raise ValueError(f"uncapped no-leverage guard: notional={notional} > cash={cash}")
+            if notional > slot + 1e-6:
+                raise ValueError(f"even-split guard: notional={notional} > slot={slot}")
 
         self.conn.execute(
             """
@@ -1304,7 +1417,7 @@ class PaperBrokerV2(PaperBroker):
             # Link to the live tracker for this signal (created by the engine) or start a new funded one.
             self._link_maker_order_tracker(
                 account_id, strategy, ticker, event_ticker, station_code, side, limit_price, qty, order_id,
-                queue_ahead, last_trade_ts_seen, fair_prob, now,
+                queue_ahead, last_trade_ts_seen, fair_prob, now, slot=slot,
             )
         self.conn.commit()
         return order_id
@@ -1331,18 +1444,20 @@ class PaperBrokerV2(PaperBroker):
 
         uncapped = is_uncapped_account(account_id)
         if uncapped:
-            # Trim to the largest sweep whose notional + exact taker fee fits in cash (no leverage).
-            cash = round(float(self.get_account(account_id)["cash_available"]), 6)
-            if qty > 0 and sum(taker_sweep_cost(levels, qty)[1:]) > cash:
+            # Trim to the largest sweep whose notional + exact taker fee fits in BOTH the even-split slot
+            # and cash (no leverage). budget = min(equity / UNCAPPED_EVEN_SPLIT_DIVISOR, cash_available).
+            slot, cash = self.uncapped_slot_usd(self.get_account(account_id))
+            budget = min(slot, cash)
+            if qty > 0 and sum(taker_sweep_cost(levels, qty)[1:]) > budget:
                 lo, hi = 0, qty
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
-                    if sum(taker_sweep_cost(levels, mid)[1:]) <= cash:
+                    if sum(taker_sweep_cost(levels, mid)[1:]) <= budget:
                         lo = mid
                     else:
                         hi = mid - 1
                 qty = lo
-                while qty > 0 and sum(taker_sweep_cost(levels, qty)[1:]) > cash:
+                while qty > 0 and sum(taker_sweep_cost(levels, qty)[1:]) > budget:
                     qty -= 1
             if qty < strategy.min_qty:
                 return None, 0, 0.0
@@ -1474,7 +1589,7 @@ class PaperBrokerV2(PaperBroker):
             # (ignores our own market impact). Links to the live taker tracker for this signal if any.
             self._link_taker_order_tracker(
                 account_id, strategy, ticker, event_ticker, station_code, side, max_price, levels, order_id,
-                total_filled, total_notional, avg_price, fair_prob, now,
+                total_filled, total_notional, avg_price, fair_prob, now, slot=slot,
             )
         self._update_equity_metrics(account_id)
         self.conn.commit()

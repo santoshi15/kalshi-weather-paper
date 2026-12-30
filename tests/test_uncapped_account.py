@@ -136,7 +136,7 @@ class TestModulePaths(unittest.TestCase):
 class TestAccountConfig(unittest.TestCase):
     def test_config(self):
         cfg = PAPER_ACCOUNTS_V2[UNC]
-        self.assertEqual(cfg.label, "v2.1 $2,500 Uncapped")
+        self.assertEqual(cfg.label, "v2.1 $2,500 Even split (1/12)")
         self.assertEqual(cfg.starting_equity, 2500.0)
         self.assertEqual(cfg.sizing_mode, "v2_uncapped")
         self.assertEqual(UNCAPPED_ACCOUNT_IDS, (UNC,))
@@ -175,31 +175,31 @@ class TestCappedUnchanged(BrokerTestBase):
 
 
 class TestUncappedSizing(BrokerTestBase):
-    def test_maker_uses_all_cash_no_caps(self):
+    def test_maker_even_split_no_caps(self):
         b = self.broker
         # Same scenario that the capped accounts cap at ~$25 / region / event limits.
         qty, rej = b.compute_order_qty_v2(UNC, S1, "KXRAIN-26DEC30-CMH", 0.84, "Midwest", "KXRAIN-26DEC30", 200, 200)
         self.assertIsNone(rej)
-        self.assertEqual(qty, 2976)  # floor(2500 / 0.84); no depth cap even though depth is only 200
+        self.assertEqual(qty, 248)  # floor((2500 / 12) / 0.84); no depth cap even though depth is only 200
         b.place_maker_order(UNC, S1, "KXRAIN-26DEC30-CMH", "KXRAIN-26DEC30", "CMH", "no", 0.84, qty,
                             no_book("X", 0.84, 200), 0.0, 0.99)
-        self.assertAlmostEqual(self.cash(), 0.16, places=6)
-        self.assertAlmostEqual(float(self.acct()["reserved_orders"]), 2499.84, places=6)
+        self.assertAlmostEqual(self.cash(), 2500 - 208.32, places=6)
+        self.assertAlmostEqual(float(self.acct()["reserved_orders"]), 208.32, places=6)
+        # equity unchanged (reserved at cost) -> next slot is still 2500/12
         qty2, rej2 = b.compute_order_qty_v2(UNC, S1, "KXRAIN-26DEC30-SDF", 0.80, "Midwest", "KXRAIN-26DEC30", 50, 50)
-        self.assertEqual((qty2, rej2), (0, "INSUFFICIENT_CASH"))
+        self.assertEqual((qty2, rej2), (260, None))  # floor(208.333333 / 0.80)
         self.assertGreaterEqual(self.cash(), 0.0)
 
     def test_high_price_region_event_caps_removed(self):
         b = self.broker
         # >=85c bet, would be capped at min($25, 1% eq) for capped accounts
         qty, rej = b.compute_order_qty_v2(UNC, S5, "KXHIGHNY-26DEC30-B41", 0.96, "Northeast", "KXHIGHNY-26DEC30", 100, 100)
-        self.assertEqual((qty, rej), (2604, None))  # floor(2500/0.96)
-        # max_positions_per_region (S1: 2) does not apply: 3 Midwest S1 orders, each sized by remaining cash
+        self.assertEqual((qty, rej), (217, None))  # floor((2500/12)/0.96)
+        # max_positions_per_region (S1: 2) does not apply: 3 Midwest S1 orders
         for i, city in enumerate(("CMH", "SDF", "CLE")):
             tkr = f"KXRAIN-26DEC31-{city}"
-            # make cash small-ish by sizing only 100 contracts per order via direct placement
             q, r = b.compute_order_qty_v2(UNC, S1, tkr, 0.80, "Midwest", "KXRAIN-26DEC31", 10, 10)
-            self.assertIsNone(r, city)
+            self.assertEqual((q, r), (260, None), city)
             b.place_maker_order(UNC, S1, tkr, "KXRAIN-26DEC31", city, "no", 0.80, 100, no_book("X", 0.80, 10), 0.0, 0.99)
         self.assertAlmostEqual(self.cash(), 2500 - 240, places=6)
 
@@ -209,17 +209,23 @@ class TestUncappedSizing(BrokerTestBase):
         self.assertEqual(b.compute_order_qty_v2(UNC, S1, "T2", 0.84, "Midwest", "E", 2000, 1501), (0, "QUEUE_AHEAD_GT_1500"))
         b.place_maker_order(UNC, S1, "T3", "E", "CMH", "no", 0.84, 10, no_book("T3", 0.84, 5), 0.0, 0.99)
         self.assertEqual(b.compute_order_qty_v2(UNC, S2, "T3", 0.96, "Midwest", "E", 10, 10), (0, "TICKER_ALREADY_ACTIVE"))
-        # min_qty: leave only $3 cash -> 3 contracts @0.84 < min_qty 5
-        b.conn.execute("UPDATE accounts SET cash_available = 3.0 WHERE account_id = ?", (UNC,))
+        # min_qty: equity still $2,500 but only $3 cash left -> 3 contracts @0.84 < min_qty 5
+        b.conn.execute("UPDATE accounts SET cash_available = 3.0, reserved_orders = 2497.0 WHERE account_id = ?", (UNC,))
         self.assertEqual(b.compute_order_qty_v2(UNC, S1, "T4", 0.84, "Midwest", "E", 10, 10), (0, "INSUFFICIENT_CASH"))
 
-    def test_taker_limited_by_depth_and_cash(self):
+    def test_taker_limited_by_depth_slot_and_cash(self):
         b = self.broker
         # depth-limited
-        q, r = b.compute_order_qty_v2(UNC, S8, "KXRAIN-26DEC30-ATL", 0.90, "Southeast", "KXRAIN-26DEC30", 300, 0)
-        self.assertEqual((q, r), (300, None))
-        # cash-limited (incl. fee): cash 100 @0.90 -> q*0.9 + fee <= 100
-        b.conn.execute("UPDATE accounts SET cash_available = 100.0 WHERE account_id = ?", (UNC,))
+        q, r = b.compute_order_qty_v2(UNC, S8, "KXRAIN-26DEC30-ATL", 0.90, "Southeast", "KXRAIN-26DEC30", 100, 0)
+        self.assertEqual((q, r), (100, None))
+        # slot-limited (incl. fee): q*0.9 + fee <= 2500/12
+        slot = 2500 / 12
+        q, r = b.compute_order_qty_v2(UNC, S8, "KXRAIN-26DEC30-ATL", 0.90, "Southeast", "KXRAIN-26DEC30", 5000, 0)
+        self.assertIsNone(r)
+        self.assertLessEqual(q * 0.90 + kalshi_taker_fee(q, 0.90), slot)
+        self.assertGreater((q + 1) * 0.90 + kalshi_taker_fee(q + 1, 0.90), slot)
+        # cash-limited (incl. fee): cash 100 (< slot) @0.90 -> q*0.9 + fee <= 100
+        b.conn.execute("UPDATE accounts SET cash_available = 100.0, reserved_orders = 2400.0 WHERE account_id = ?", (UNC,))
         q, r = b.compute_order_qty_v2(UNC, S8, "KXRAIN-26DEC30-ATL", 0.90, "Southeast", "KXRAIN-26DEC30", 5000, 0)
         self.assertIsNone(r)
         self.assertLessEqual(q * 0.90 + kalshi_taker_fee(q, 0.90), 100.0)
@@ -237,19 +243,21 @@ class TestUncappedSizing(BrokerTestBase):
         self.assertEqual(row["capacity_qty"], 5050)  # displayed ask depth at/below max price
         self.assertEqual(row["shadow_active"], 0)
         self.assertEqual(row["shadow_end_reason"], "TAKER_IMMEDIATE")
+        self.assertEqual(row["real_sizing_divisor"], 12)
 
     def test_no_drawdown_halt(self):
         b = self.broker
-        oid = b.place_maker_order(UNC, S1, "KXRAIN-26DEC30-CMH", "KXRAIN-26DEC30", "CMH", "no", 0.84, 2000,
+        q0, _ = b.compute_order_qty_v2(UNC, S1, "KXRAIN-26DEC30-CMH", 0.84, "Midwest", "E", 0, 0)
+        oid = b.place_maker_order(UNC, S1, "KXRAIN-26DEC30-CMH", "KXRAIN-26DEC30", "CMH", "no", 0.84, q0,
                                   no_book("X", 0.84, 0), 0.0, 0.99)
         b.process_fifo_trades("KXRAIN-26DEC30-CMH", [TradePrint("t", 10.0, 0.20, 5000, "yes")])
         self.assertEqual(self.order(oid)["status"], "filled")
-        b.settle_market("KXRAIN-26DEC30-CMH", "yes")  # -$1,680 (67%)
+        b.settle_market("KXRAIN-26DEC30-CMH", "yes")  # -$208.32 (8.3% > the capped 5% daily stop)
         a = self.acct()
         self.assertEqual(int(a["halted"]), 0)
-        self.assertGreater(float(a["max_drawdown_pct"]), 0.6)
+        self.assertGreater(float(a["max_drawdown_pct"]), 0.08)
         q, r = b.compute_order_qty_v2(UNC, S1, "KXRAIN-26DEC30-SDF", 0.80, "Midwest", "KXRAIN-26DEC30", 10, 10)
-        self.assertEqual((q, r), (1025, None))  # floor(820 / 0.80)
+        self.assertEqual((q, r), (238, None))  # floor((2291.68 / 12) / 0.80)
         # Even a (manually) halted flag never blocks the uncapped account.
         b.conn.execute("UPDATE accounts SET halted = 1, halt_reason = 'X', daily_date_utc = ? WHERE account_id = ?",
                        (a["daily_date_utc"], UNC))
@@ -295,7 +303,7 @@ class TestFillsAndShadow(BrokerTestBase):
 
     def test_partial_fills_bounded_by_tape_and_no_double_count(self):
         b = self.broker
-        oid_u = self.place(UNC, 2976)
+        oid_u = self.place(UNC, 248)
         oid_c = self.place("acct_v2_2500", 29)
         tape1 = [TradePrint("a", 2.0, 0.16, 150, "yes")]  # 150 at our price; 100 ahead -> 50 through
         b.process_fifo_trades(self.TKR, tape1)
@@ -337,7 +345,7 @@ class TestFillsAndShadow(BrokerTestBase):
 
     def test_shadow_ends_on_real_cancel_and_settlement(self):
         b = self.broker
-        oid = self.place(UNC, 1000)
+        oid = self.place(UNC, 248)
         b.process_fifo_trades(self.TKR, [TradePrint("a", 2.0, 0.16, 130, "yes")])
         b.cancel_stale_or_invalid_orders(self.TKR, no_book(self.TKR, 0.84, 100), 0.50, False, False, False)
         row = self.liq(oid)
@@ -367,7 +375,7 @@ class TestFillsAndShadow(BrokerTestBase):
     def test_shadow_capacity_ge_actual_and_matches_fifo(self):
         """With ample cash the shadow equals the real FIFO fill (same rules, independent state)."""
         b = self.broker
-        oid = self.place(UNC, 2976, qa=300)
+        oid = self.place(UNC, 248, qa=300)
         tape = [TradePrint("a", 2.0, 0.16, 120, "yes"), TradePrint("b", 2.5, 0.16, 90, "no"),
                 TradePrint("c", 3.0, 0.16, 250, "yes"), TradePrint("d", 3.5, 0.17, 33, "yes")]
         b.process_fifo_trades(self.TKR, tape[:2])
@@ -406,7 +414,7 @@ class TestIdempotentMigration(unittest.TestCase):
                 self.assertEqual(before, after)
                 a = b2.get_account(UNC)
                 self.assertEqual((a["label"], a["sizing_mode"], a["starting_equity"], a["cash_available"]),
-                                 ("v2.1 $2,500 Uncapped", "v2_uncapped", 2500.0, 2500.0))
+                                 ("v2.1 $2,500 Even split (1/12)", "v2_uncapped", 2500.0, 2500.0))
                 self.assertEqual(b2.conn.execute("SELECT COUNT(*) FROM accounts WHERE account_id=?", (UNC,)).fetchone()[0], 1)
                 # forward fills only: no backfilled orders/fills/positions
                 for t in ("orders", "fills", "positions"):
@@ -434,7 +442,8 @@ class TestSnapshot(BrokerTestBase):
         self.assertEqual(ids.index(UNC), ids.index("acct_v2_2500") + 1)  # ordered after capped $2,500
         u = snap["uncapped"]
         self.assertEqual(u["account_id"], UNC)
-        self.assertEqual(u["label"], "v2.1 $2,500 Uncapped")
+        self.assertEqual(u["label"], "v2.1 $2,500 Even split (1/12)")
+        self.assertEqual(u["sizing"], {"rule": "even_split", "divisor": 12, "slot_usd": 208.33})
         self.assertIn("market impact", u["note"].lower())
         self.assertEqual(len(u["rows"]), 1)
         r = u["rows"][0]

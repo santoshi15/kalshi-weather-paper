@@ -45,7 +45,7 @@ BATCH_WAIT = timedelta(hours=6)
 BATCH_LIMIT = 50
 ROUTINE = {"notable_loss": "loss", "notable_win": "win", "trade_settled": "milestone"}
 UNCAPPED_ACCT = "acct_v2_2500_uncapped"
-UNCAPPED_LABEL = "v2.1 $2,500 Uncapped"
+UNCAPPED_LABEL = "v2.1 $2,500 Even split (1/12)"
 UNCAPPED_START = 2500.0
 # (threshold id, equity predicate, threshold value in USD)
 UNCAPPED_THRESHOLDS = (

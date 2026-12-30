@@ -868,16 +868,49 @@ class TestMigration(unittest.TestCase):
                         for t in ("accounts", "orders", "fills", "positions", "equity_curve", "uncapped_liquidity")}
 
             before = dump(b.conn)
+            # both KW-29 resting uncapped makers (o_live, o_set: never filled) are still open
+            reserved_live = float(b.conn.execute("SELECT SUM(capital_reserved) FROM orders WHERE order_id IN (?, ?)",
+                                                 (o_live, o_set)).fetchone()[0])
+            unc_before = b.conn.execute("SELECT * FROM accounts WHERE account_id = ?", (UNC,)).fetchone()
             b.close()
-            for _ in range(2):  # restart twice -> idempotent
+
+            def without(d, oids):
+                # everything except the uncapped account row and the resize-canceled order rows
+                out = dict(d)
+                out["accounts"] = [r for r in d["accounts"] if r[0] != UNC]
+                out["orders"] = [r for r in d["orders"] if r[0] not in oids]
+                return out
+
+            first = None
+            for i in range(2):  # restart twice -> idempotent
                 b2 = PaperBrokerV2(db)
-                self.assertEqual(dump(b2.conn), before)
+                now_dump = dump(b2.conn)
+                # KW-31: the KW-29 resting all-cash orders are resize-canceled once; nothing else changes
+                # (the taker o_tk, its fill/position and the capped order are untouched).
+                self.assertEqual(without(now_dump, (o_live, o_set)), without(before, (o_live, o_set)))
+                if first is None:
+                    first = now_dump
+                else:
+                    self.assertEqual(now_dump, first)  # second restart cancels nothing
+                for oid in (o_live, o_set):
+                    o = b2.conn.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
+                    self.assertEqual((o["status"], o["cancel_reason"], o["qty_remaining"], o["capital_reserved"]),
+                                     ("canceled", broker_mod.EVEN_SPLIT_RESIZE_CANCEL_REASON, 0, 0.0))
+                a = b2.get_account(UNC)
+                self.assertAlmostEqual(a["cash_available"], unc_before["cash_available"] + reserved_live, places=6)
+                self.assertAlmostEqual(a["reserved_orders"], unc_before["reserved_orders"] - reserved_live, places=6)
+                self.assertEqual(a["locked_positions"], unc_before["locked_positions"])
+                self.assertEqual(a["realized_pnl"], unc_before["realized_pnl"])
+                meta = b2.get_tracker_meta(broker_mod.EVEN_SPLIT_MIGRATION_KEY)
+                self.assertEqual(sorted(meta["canceled_unfilled"]), sorted([o_live, o_set]))
                 rows = {r["real_order_id"]: r for r in b2.conn.execute("SELECT * FROM uncapped_trackers")}
                 self.assertEqual(set(rows), {o_live, o_set, o_tk})
                 self.assertTrue(all(r["funded"] == 1 and r["source"] == "legacy_uncapped_liquidity" for r in rows.values()))
                 live = rows[o_live]
-                self.assertEqual((live["shadow_active"], live["shadow_queue_ahead_rem"], live["event_ticker"], live["family"]),
-                                 (1, 100.0, EV, "KXRAIN"))
+                # legacy queue position migrated; the shadow ended with the resize cancel (normal cancel path)
+                self.assertEqual((live["shadow_active"], live["shadow_end_reason"], live["shadow_queue_ahead_rem"],
+                                  live["event_ticker"], live["family"]),
+                                 (0, broker_mod.EVEN_SPLIT_RESIZE_CANCEL_REASON, 100.0, EV, "KXRAIN"))
                 st = rows[o_set]
                 self.assertEqual((st["settlement_result"], st["hypo_payout"]), ("no", 70.0))
                 self.assertAlmostEqual(st["hypo_net_pnl"], 70 - 70 * 0.84, places=6)
@@ -885,11 +918,11 @@ class TestMigration(unittest.TestCase):
                 self.assertEqual((tk["capacity_qty"], tk["capacity_fee"], tk["settlement_result"]),
                                  (40, kalshi_taker_fee(40, 0.90), None))
                 b2.close()
-            # migrated live shadow keeps working, and legacy table is never written again
+            # ended shadow no longer advances, and legacy table is never written again
             b3 = PaperBrokerV2(db)
             b3.process_fifo_trades("KXRAIN-26DEC30-L1", [tp("a", 5.0, 0.84, 130)])
             r = b3.conn.execute("SELECT * FROM uncapped_trackers WHERE real_order_id = ?", (o_live,)).fetchone()
-            self.assertEqual(r["capacity_qty"], 30)
+            self.assertEqual(r["capacity_qty"], 0)
             self.assertEqual(dump(b3.conn)["uncapped_liquidity"], before["uncapped_liquidity"])
             b3.settle_market("KXRAIN-26DEC30-L3", "no")
             tk = b3.conn.execute("SELECT * FROM uncapped_trackers WHERE real_order_id = ?", (o_tk,)).fetchone()

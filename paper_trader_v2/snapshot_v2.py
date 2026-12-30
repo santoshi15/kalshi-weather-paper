@@ -26,6 +26,22 @@ import sys
 import tempfile
 
 ROOT = "/workspace/kalshi-weather"
+
+
+def _load_even_split_divisor() -> int:
+    """UNCAPPED_EVEN_SPLIT_DIVISOR from the sibling strategies_v2_frozen.py (loaded by file path so a
+    different copy on sys.path can never shadow it)."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategies_v2_frozen.py")
+    spec = importlib.util.spec_from_file_location("_kw_strategies_v2_frozen_snapshot", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses resolve string annotations via sys.modules
+    spec.loader.exec_module(mod)
+    return int(mod.UNCAPPED_EVEN_SPLIT_DIVISOR)
+
+
+UNCAPPED_EVEN_SPLIT_DIVISOR = _load_even_split_divisor()
 V2_DIR = os.path.join(ROOT, "paper_trader_v2")
 V2_DB = os.path.join(V2_DIR, "paper_trading_v2.sqlite")
 V2_PID = os.path.join(V2_DIR, "paper_trader_v2.pid")
@@ -35,8 +51,11 @@ EXPORT_PUBLIC = os.path.join(ROOT, "web-pwa", "public", "snapshot_v2.json")
 DEFAULT_ACCOUNT_V2 = "acct_v2_2500"
 UNCAPPED_ACCOUNT_V2 = "acct_v2_2500_uncapped"
 UNCAPPED_NOTE = (
-    "Uncapped paper account: same v2.1 signals/gates/cancels as the capped accounts, no portfolio caps, "
-    "no drawdown halt. Every valid signal gets an unlimited-cash capacity tracker, whether or not the "
+    "Even-split paper account (v2.1 $2,500 Even split 1/12, id acct_v2_2500_uncapped): same v2.1 "
+    "signals/gates/cancels as the capped accounts, no portfolio caps, no drawdown halt. Each bet is sized "
+    "at current equity / 12 (recomputed at every placement), limited by available cash; when less than a "
+    "full slot of cash is left the remaining cash is used (subject to the strategy minimum quantity). "
+    "Every valid signal gets an unlimited-cash capacity tracker, whether or not the "
     "account could fund it: capacity_qty = contracts that traded through our FIFO queue position on the real "
     "Kalshi tape while the strategy's order would still be live; for takers = displayed ask depth at or below "
     "max price. Capacity IGNORES OUR OWN MARKET IMPACT (a large real order would change the book/queue). "
@@ -46,7 +65,7 @@ HYPOTHETICAL_NOTE = (
     "HYPOTHETICAL P&L: each tracker's full capacity settled at $1 (winning side) / $0, minus capacity cost and "
     "fees (maker $0; taker exact Kalshi taker fee). Completely separate from the account's real paper P&L; "
     "ignores our own market impact. Independent trackers on the same ticker (different side/price/strategy) "
-    "can count the same trade prints, so totals can overlap. Funded = the uncapped account placed a real "
+    "can count the same trade prints, so totals can overlap. Funded = the even-split account placed a real "
     "paper order for the signal (real fills are part of the capacity); unfunded = no real order "
     "(see unfunded_reason)."
 )
@@ -144,6 +163,12 @@ def build_uncapped_section(conn: sqlite3.Connection, account_id: str = UNCAPPED_
         )
         out["account"] = a
         out["label"] = a.get("label")
+        # KW-31 even-split sizing: next bet size = current equity / divisor (capped by available cash).
+        out["sizing"] = {
+            "rule": "even_split",
+            "divisor": UNCAPPED_EVEN_SPLIT_DIVISOR,
+            "slot_usd": round(max(0.0, a["equity"]) / UNCAPPED_EVEN_SPLIT_DIVISOR, 2),
+        }
     tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     rows: list = []
     if "uncapped_trackers" in tbls:
