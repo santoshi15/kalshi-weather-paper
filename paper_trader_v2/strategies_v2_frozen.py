@@ -344,4 +344,34 @@ PAPER_ACCOUNTS_V2: Dict[str, AccountConfigV2] = {
         max_region_pct=0.15,
         max_daily_drawdown_pct=0.05,
     ),
+    # KW-29: UNCAPPED $2,500 comparison account (paper only, forward fills only).
+    # Same v2.1 signals/gates/cancels as the capped accounts, but sizing_mode="v2_uncapped"
+    # makes PaperBrokerV2 bypass ALL portfolio/risk caps (3%/trade, liquidity cap, >=85c cap,
+    # strategy per-position/region/event caps, max_positions_per_region) and the daily
+    # drawdown halt. The numeric cap fields below are therefore NOT used for this account;
+    # they are set to non-binding values for clarity only. See
+    # PaperBrokerV2._compute_order_qty_uncapped for the exact sizing rule.
+    "acct_v2_2500_uncapped": AccountConfigV2(
+        account_id="acct_v2_2500_uncapped",
+        label="v2.1 $2,500 Uncapped",
+        starting_equity=2500.0,
+        sizing_mode="v2_uncapped",
+        max_equity_pct_per_trade=1.0,
+        high_price_threshold=1.0,
+        high_price_cap_usd=2500.0,
+        high_price_cap_pct=1.0,
+        max_event_pct=1.0,
+        max_region_pct=1.0,
+        max_daily_drawdown_pct=1.0,
+    ),
 }
+
+UNCAPPED_SIZING_MODE = "v2_uncapped"
+UNCAPPED_ACCOUNT_IDS = tuple(
+    aid for aid, cfg in PAPER_ACCOUNTS_V2.items() if cfg.sizing_mode == UNCAPPED_SIZING_MODE
+)
+
+
+def is_uncapped_account(account_id: str) -> bool:
+    cfg = PAPER_ACCOUNTS_V2.get(account_id)
+    return cfg is not None and cfg.sizing_mode == UNCAPPED_SIZING_MODE

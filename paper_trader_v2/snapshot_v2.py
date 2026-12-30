@@ -33,6 +33,14 @@ EXPORT_LOCAL = os.path.join(V2_DIR, "live_snapshot_v2.json")
 EXPORT_DIST = os.path.join(ROOT, "web-pwa", "dist", "snapshot_v2.json")
 EXPORT_PUBLIC = os.path.join(ROOT, "web-pwa", "public", "snapshot_v2.json")
 DEFAULT_ACCOUNT_V2 = "acct_v2_2500"
+UNCAPPED_ACCOUNT_V2 = "acct_v2_2500_uncapped"
+UNCAPPED_NOTE = (
+    "Uncapped paper account: same v2.1 signals/gates/cancels as the capped accounts, no portfolio caps, "
+    "no drawdown halt. capacity_qty = contracts that traded through our FIFO queue position on the real "
+    "Kalshi tape while the strategy's order would still be live (unlimited cash); for takers = displayed "
+    "ask depth at or below max price at placement. Capacity IGNORES OUR OWN MARKET IMPACT (a large real "
+    "order would change the book/queue). Not part of the shared $2,500 All Live total."
+)
 
 sys.path.insert(0, os.path.join(ROOT, "dashboard"))
 with contextlib.redirect_stdout(io.StringIO()):
@@ -64,6 +72,62 @@ def _write_atomic(dest_path: str, payload_text: str) -> None:
         raise
 
 
+def build_uncapped_section(conn: sqlite3.Connection, account_id: str = UNCAPPED_ACCOUNT_V2) -> dict:
+    """Uncapped account summary + per-order liquidity capacity rows (read-only; tolerant of old DBs)."""
+    out = {"account_id": account_id, "note": UNCAPPED_NOTE, "account": None, "rows": [], "totals": {}}
+    acct = conn.execute("SELECT * FROM accounts WHERE account_id = ?", (account_id,)).fetchone()
+    if acct is not None:
+        a = dict(acct)
+        a["equity"] = round(
+            float(a["cash_available"]) + float(a["reserved_orders"]) + float(a["locked_positions"]), 6
+        )
+        out["account"] = a
+        out["label"] = a.get("label")
+    has_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='uncapped_liquidity'"
+    ).fetchone()
+    rows = []
+    if has_tbl:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT ul.order_id, ul.strategy_id, ul.ticker, ul.side, ul.order_type, ul.limit_price,
+                       ul.qty_ordered, ul.queue_ahead_init, ul.displayed_depth_at_placement,
+                       ul.capacity_qty, ul.capacity_notional, ul.shadow_active, ul.shadow_end_reason,
+                       ul.shadow_end_utc, ul.created_utc,
+                       o.status, o.qty_filled AS actual_filled_qty,
+                       COALESCE((SELECT SUM(f.notional) FROM fills f WHERE f.order_id = ul.order_id), 0.0)
+                           AS actual_filled_notional
+                FROM uncapped_liquidity ul LEFT JOIN orders o ON o.order_id = ul.order_id
+                WHERE ul.account_id = ?
+                ORDER BY ul.created_utc DESC
+                """,
+                (account_id,),
+            )
+        ]
+    for r in rows:
+        r["actual_filled_qty"] = int(r["actual_filled_qty"] or 0)
+        r["actual_filled_notional"] = round(float(r["actual_filled_notional"] or 0.0), 6)
+    act_q = sum(r["actual_filled_qty"] for r in rows)
+    cap_q = sum(int(r["capacity_qty"] or 0) for r in rows)
+    act_n = round(sum(r["actual_filled_notional"] for r in rows), 4)
+    cap_n = round(sum(float(r["capacity_notional"] or 0.0) for r in rows), 4)
+    out["rows"] = rows
+    out["totals"] = {
+        "orders": len(rows),
+        "maker_orders": sum(1 for r in rows if r["order_type"] == "maker"),
+        "taker_orders": sum(1 for r in rows if r["order_type"] == "taker"),
+        "shadow_active": sum(1 for r in rows if r["shadow_active"]),
+        "actual_filled_qty": act_q,
+        "capacity_qty": cap_q,
+        "actual_filled_notional": act_n,
+        "capacity_notional": cap_n,
+        "capacity_utilization_pct": round(100.0 * act_q / cap_q, 2) if cap_q > 0 else None,
+    }
+    return out
+
+
 def build_v2_snapshot(db_path: str = V2_DB) -> dict:
     # Point dashboard/server.py module globals temporarily at v2 DB/PID (in this process only!)
     orig_db = dash.PAPER_DB
@@ -93,6 +157,7 @@ def build_v2_snapshot(db_path: str = V2_DB) -> dict:
             sample_fills = all_rows("fills", "filled_utc DESC")
             sample_positions = all_rows("positions", "opened_utc DESC")
             sample_accounts = all_rows("accounts", "starting_equity ASC, account_id ASC")
+            uncapped = build_uncapped_section(conn)
         finally:
             conn.close()
 
@@ -125,6 +190,8 @@ def build_v2_snapshot(db_path: str = V2_DB) -> dict:
             "all_orders": sample_orders,
             "all_fills": sample_fills,
             "all_positions": sample_positions,
+            # KW-29: uncapped account liquidity-capacity report (NOT part of the $2,500 All Live total).
+            "uncapped": uncapped,
         }
     finally:
         dash.PAPER_DB = orig_db

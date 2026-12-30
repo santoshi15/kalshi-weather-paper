@@ -41,6 +41,7 @@ from paper_trader_v2.strategies_v2_frozen import (
     ENGINE_VERSION_V2,
     FROZEN_STRATEGIES_V2,
     PAPER_ACCOUNTS_V2,
+    UNCAPPED_ACCOUNT_IDS,
     StrategyConfigV2,
     kalshi_taker_fee,
 )
@@ -749,6 +750,51 @@ def evaluate_strategy_candidate_v2(
     return results
 
 
+MAX_UNCAPPED_MAINT_MARKETS = 20
+
+
+def select_scan_markets(broker: PaperBrokerV2, markets: List[dict]) -> Tuple[List[dict], List[dict]]:
+    """Return (scan_markets, maint_markets).
+
+    scan_markets is computed EXACTLY as before KW-29 but with the "has resting order" priority taken
+    from CAPPED accounts only, so the uncapped account's extra resting orders can never change which
+    100 markets the capped accounts scan or the scan order. maint_markets (<= 20) are tickers outside
+    that set where the uncapped account has a resting order or an active shadow-liquidity tracker and
+    no capped account has a resting order; they get fills/shadow/cancel maintenance only.
+    """
+    unc = tuple(UNCAPPED_ACCOUNT_IDS) or ("__none__",)
+    ph = ",".join("?" for _ in unc)
+    open_order_tickers = set(
+        r[0] for r in broker.conn.execute(
+            f"SELECT DISTINCT ticker FROM orders WHERE status IN ('open', 'partial') AND account_id NOT IN ({ph})",
+            unc,
+        ).fetchall()
+    )
+    markets.sort(
+        key=lambda m: (
+            0 if m["ticker"] in open_order_tickers else 1,
+            0 if m["_family"] == "KXRAIN" else (1 if m["_family"] in ("KXTEMP", "KXLOW") else 2),
+            m["_hrs_to_close"],
+        )
+    )
+    scan_markets = markets[:100]
+    scan_set = {m["ticker"] for m in scan_markets}
+    unc_tickers = set(
+        r[0] for r in broker.conn.execute(
+            f"""
+            SELECT ticker FROM orders WHERE status IN ('open', 'partial') AND account_id IN ({ph})
+            UNION SELECT ticker FROM uncapped_liquidity WHERE shadow_active = 1 AND order_type = 'maker'
+            """,
+            unc,
+        ).fetchall()
+    )
+    maint = [
+        m for m in markets[100:]
+        if m["ticker"] in unc_tickers and m["ticker"] not in scan_set and m["ticker"] not in open_order_tickers
+    ]
+    return scan_markets, maint[:MAX_UNCAPPED_MAINT_MARKETS]
+
+
 class PaperTradingEngineV2:
     def __init__(self, db_path: str = DB_PATH):
         self.broker = PaperBrokerV2(db_path)
@@ -894,19 +940,7 @@ class PaperTradingEngineV2:
         station_dates = [(m["_station"].code, m["_target_date"]) for m in markets]
         stale_stations = self.weather.refresh_if_due(station_dates, force=(self.cycle_num == 1))
 
-        open_order_tickers = set(
-            r[0] for r in self.broker.conn.execute(
-                "SELECT DISTINCT ticker FROM orders WHERE status IN ('open', 'partial')"
-            ).fetchall()
-        )
-        markets.sort(
-            key=lambda m: (
-                0 if m["ticker"] in open_order_tickers else 1,
-                0 if m["_family"] == "KXRAIN" else (1 if m["_family"] in ("KXTEMP", "KXLOW") else 2),
-                m["_hrs_to_close"],
-            )
-        )
-        scan_markets = markets[:100]
+        scan_markets, maint_markets = select_scan_markets(self.broker, markets)
 
         books: Dict[str, OrderBookSnapshot] = {}
         trades_map: Dict[str, List[TradePrint]] = {}
@@ -916,7 +950,7 @@ class PaperTradingEngineV2:
             return t, self.fetch_book_and_trades(t)
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            for t, (bk, trs) in ex.map(_poll, scan_markets):
+            for t, (bk, trs) in ex.map(_poll, scan_markets + maint_markets):
                 if bk is not None:
                     books[t] = bk
                 trades_map[t] = trs
@@ -927,6 +961,31 @@ class PaperTradingEngineV2:
         cancels_count = self.broker.cancel_disabled_strategy_orders()
 
         ordered_strats = [FROZEN_STRATEGIES_V2[sid] for sid in STRATEGY_PRIORITY if sid in FROZEN_STRATEGIES_V2]
+
+        # KW-29 maintenance-only markets: tickers where ONLY the uncapped account has a resting order
+        # or a live shadow-liquidity tracker and that fell outside the capped scan window. Process FIFO
+        # fills/shadow + the same cancels; NO new candidate evaluation/placement (so no account trades
+        # outside the unchanged capped scan set). By construction no capped account has a resting
+        # order on these tickers, so capped fills/cancels are unaffected.
+        for m in maint_markets:
+            ticker = m["ticker"]
+            book = books.get(ticker)
+            if book is None:
+                continue
+            st_m: StationMeta = m["_station"]
+            tdate_m: dt.date = m["_target_date"]
+            station_stale_m, _ = self.weather.is_station_stale(st_m.code)
+            summ_m = self.weather.obs_cache.get((st_m.code, tdate_m))
+            fair_yes_m, _ = self.weather.compute_fair_yes_and_note(m["_family"], st_m, tdate_m, m, now_utc)
+            fills_count += self.broker.process_fifo_trades(ticker, trades_map.get(ticker, []))
+            cancels_count += self.broker.cancel_stale_or_invalid_orders(
+                ticker=ticker,
+                book=book,
+                current_fair_yes=fair_yes_m,
+                station_stale=station_stale_m,
+                asos_has_precip=bool(summ_m and summ_m.has_measurable_precip),
+                asos_has_trace=bool(summ_m and summ_m.has_trace_precip),
+            )
 
         for m in scan_markets:
             ticker = m["ticker"]

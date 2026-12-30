@@ -14,6 +14,12 @@ run posts one trade_review_batch with full totals and up to 50 largest absolute 
 Failed batches stay buffered. Immediate drawdown_alert (combined daily PnL <= -40
 once per Chicago day) and daemon_stalled alerts and their retries go first.
 
+KW-29 uncapped account (acct_v2_2500_uncapped) is EXCLUDED from routine batches, milestones and
+the combined daily drawdown (load_settled never reads it). It only produces immediate
+drawdown_alert events (reason uncapped_equity_threshold) once EVER per threshold: equity
+(cash + reserved + locked) <= 50% of its $2,500 start, and equity < $50. Sent markers persist
+in state key "uncapped_threshold_alerts_sent"; failed POSTs retry via pending_bodies.
+
 First run (no ops/event_state.json) records every already-settled position as baseline and
 sends nothing. --dry-run never POSTs and never writes state.
 The webhook secret is read only from env ROUTINE_WEBHOOK_SECRET_D32F631CFC18 and never printed.
@@ -38,6 +44,14 @@ MILESTONE = 10
 BATCH_WAIT = timedelta(hours=6)
 BATCH_LIMIT = 50
 ROUTINE = {"notable_loss": "loss", "notable_win": "win", "trade_settled": "milestone"}
+UNCAPPED_ACCT = "acct_v2_2500_uncapped"
+UNCAPPED_LABEL = "v2.1 $2,500 Uncapped"
+UNCAPPED_START = 2500.0
+# (threshold id, equity predicate, threshold value in USD)
+UNCAPPED_THRESHOLDS = (
+    ("half_start", lambda eq, start: eq <= 0.5 * start, lambda start: 0.5 * start),
+    ("below_50", lambda eq, start: eq < 50.0, lambda start: 50.0),
+)
 
 
 def log(msg):
@@ -74,6 +88,49 @@ def load_settled():
                     "side": r["side"], "qty": r["qty"], "pnl": float(r["pnl"] or 0.0),
                     "settled_utc": r["settled_utc"]})
     c.close()
+    return out
+
+
+def load_uncapped_equity():
+    """Return (equity, starting_equity, label) for the uncapped account, or None if the DB/account
+    does not exist yet or cannot be read. Never raises."""
+    try:
+        if not os.path.exists(DB_V2):
+            return None
+        c = ro(DB_V2)
+        try:
+            r = c.execute(
+                "SELECT cash_available, reserved_orders, locked_positions, starting_equity, label "
+                "FROM accounts WHERE account_id = ?", (UNCAPPED_ACCT,)
+            ).fetchone()
+        finally:
+            c.close()
+        if r is None:
+            return None
+        eq = round(float(r["cash_available"] or 0) + float(r["reserved_orders"] or 0)
+                   + float(r["locked_positions"] or 0), 4)
+        return eq, float(r["starting_equity"] or UNCAPPED_START), r["label"] or UNCAPPED_LABEL
+    except Exception as e:
+        log(f"WARN: uncapped equity check skipped: {type(e).__name__}")
+        return None
+
+
+def uncapped_threshold_events(st, base):
+    """Immediate (never batched) drawdown_alert events for uncapped equity thresholds, once ever each."""
+    info = load_uncapped_equity()
+    if info is None:
+        return []
+    eq, start, label = info
+    sent = st.get("uncapped_threshold_alerts_sent", [])
+    out = []
+    for tid, hit, th in UNCAPPED_THRESHOLDS:
+        if tid in sent or not hit(eq, start):
+            continue
+        out.append((f"uncapped_dd:{tid}", {
+            "event": "drawdown_alert", "reason": "uncapped_equity_threshold",
+            "account": UNCAPPED_ACCT, "label": label, "equity": eq,
+            "starting_equity": start, "threshold_id": tid, "threshold_usd": round(th(start), 2),
+            **base}))
     return out
 
 
@@ -255,6 +312,10 @@ def run_locked(lf, dry):
                                        "today_combined_realized_pnl": today_pnl, "by_account": by_acct,
                                        "threshold": DD_TH, **base}))
 
+    # KW-29: uncapped account equity thresholds (immediate; eid prefix "uncapped_dd" is never routine)
+    unc_events = uncapped_threshold_events(st, base)
+    events.extend(unc_events)
+
     # KW-20: daemon_stalled -- only when the local watchdog had to kill/restart the SAME hung daemon
     # more than once within an hour (single self-healed hiccups stay quiet). At most one alert per
     # daemon per hour. Source: ops/stall_restarts.log lines "<epoch> <name> pid=<pid> age=<s>s".
@@ -318,6 +379,12 @@ def run_locked(lf, dry):
     if any(eid == f"dd:{today}" for eid, _ in events):
         st.setdefault("drawdown_alert_days", []).append(today)
         st["drawdown_alert_days"] = st["drawdown_alert_days"][-60:]
+    if unc_events:
+        done = st.setdefault("uncapped_threshold_alerts_sent", [])
+        for eid, _ in unc_events:
+            tid = eid.split(":", 1)[1]
+            if tid not in done:
+                done.append(tid)
     st["pending"] = sorted(failed)
     st["pending_bodies"] = failed
     st["last_run_utc"] = now.isoformat()
