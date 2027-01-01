@@ -6,9 +6,13 @@ Why: GitHub Actions (Azure datacenter IPs) load charts.youtube.com artist pages 
 reCAPTCHA-Enterprise-gated youtubei/v1/browse request never fires (st=[]), so engine_nw on GHA
 cannot refresh KXYTVIEWSW/KXYTVIEWSHIGH daily views. This box CAN fetch them.
 
-What it does every --interval seconds (default 30 min):
+Every --interval seconds check for a due CT slot or challenge retry. Only when due:
+  YT_PULL_SLOTS_CT defaults to 10:00,16:00,20:00. The final slot is catch-up.
+  Each slot targets today-2 before YT_PUBLISH_HOUR_CT (12), today-1 thereafter.
+  YT_BROWSER_PROFILE_DIR optionally names a dedicated Chrome user data directory.
+  Missing directories start empty. Sign in manually and close Chrome before use.
   1. Lists active artists from open Kalshi KXYTVIEWSW + KXYTVIEWSHIGH markets (public API).
-  2. Fetches each artist's Global daily views from charts.youtube.com with the SAME
+  2. Fetches each behind artist's Global daily views from charts.youtube.com with the SAME
      engine_nw Playwright code (_launch_yt_browser / fetch_yt_daily).
   3. Upserts ONE dedicated Neon blob `yt_oracle_live.json` in paper_state_blobs.
 
@@ -24,6 +28,7 @@ import gzip
 import hashlib
 import json
 import os
+import random
 import sys
 import time
 import traceback
@@ -220,6 +225,7 @@ def _install_lean_browser() -> None:
 
 BACKOFF = os.path.join(ROOT, "ops", "yt_pusher_backoff.json")
 BACKOFF_S = 1800
+DEFAULT_SLOTS = "10:00,16:00,20:00"
 
 
 def utc(ts):
@@ -259,10 +265,9 @@ def merge_artist(previous, result, now):
 
 
 def fetch_pass(todo, mids, pg, results, challenged):
-    consecutive = 0
     for i, artist in enumerate(todo):
         if i:
-            time.sleep(0.8)  # preserve engine batch pacing
+            time.sleep(random.uniform(60, 120))
         try:
             result = engine_nw.fetch_yt_daily([artist], mids, pg=pg).get(artist)
         except Exception as exc:
@@ -270,36 +275,47 @@ def fetch_pass(todo, mids, pg, results, challenged):
         results[artist] = result or {"error": "missing_result"}
         if is_challenge(results[artist]):
             challenged.append(artist)
-            consecutive += 1
-            if consecutive == 3:
-                for remaining in todo[i + 1:]:
-                    results[remaining] = {"error": "skipped_after_challenge"}
-                break
-        else:
-            consecutive = 0
+            for remaining in todo[i + 1:]:
+                results[remaining] = {"error": "skipped_after_challenge"}
+            break
 
 
 def fetch_results(artists, mids, challenged):
     from playwright.sync_api import sync_playwright
     results = {}
-    todo = artists
-    for pass_no in range(2):
-        try:
-            with sync_playwright() as p:
-                b, _ctx, pg = engine_nw._launch_yt_browser(p)
-                try:
-                    fetch_pass(todo, mids, pg, results, challenged)
-                finally:
-                    b.close()
-        except Exception as exc:
-            for artist in todo:
-                results.setdefault(artist, {"error": f"browser_{type(exc).__name__}"})
-            break
-        todo = [a for a in todo if not results[a].get("daily_views")]
-        if challenged or not todo or pass_no:
-            break
-        time.sleep(5)
+    profile = os.getenv("YT_BROWSER_PROFILE_DIR")
+    if profile:
+        os.makedirs(profile, exist_ok=True)
+    try:
+        with sync_playwright() as p:
+            if profile:
+                owner = p.chromium.launch_persistent_context(
+                    user_data_dir=profile, channel="chrome", headless=False)
+                pg = owner.new_page()
+            else:
+                owner, _, pg = engine_nw._launch_yt_browser(p)
+            try:
+                fetch_pass(artists, mids, pg, results, challenged)
+            finally:
+                owner.close()
+    except Exception as exc:
+        for artist in artists:
+            results.setdefault(artist, {"error": f"browser_{type(exc).__name__}"})
     return results
+
+
+def due_slot(now, state):
+    """Stable daily jitter across supervisor launches. Expire missed slots after 45 min."""
+    local = dt.datetime.fromtimestamp(now, engine_nw.CT)
+    due = None
+    for label in sorted(os.getenv("YT_PULL_SLOTS_CT", DEFAULT_SLOTS).split(",")):
+        clock = dt.datetime.strptime(label.strip(), "%H:%M").time()
+        start = dt.datetime.combine(local.date(), clock, engine_nw.CT)
+        key = start.isoformat()
+        jitter = random.Random(key).randint(0, 120)
+        if jitter <= now - start.timestamp() < 2700 and key > state.get("last_slot", ""):
+            due = key
+    return due
 
 
 def refresh_once() -> bool:
@@ -313,6 +329,11 @@ def refresh_once() -> bool:
     if t0 < deadline:
         log(f"backoff: skipping attempt until {utc(deadline)}")
         return True
+    slot = due_slot(t0, state)
+    if not slot and not (deadline and state.get("challenged")):
+        log("no pull due")
+        return True
+    expected = engine_nw.yt_expected_day(t0).isoformat()
     artists = active_artists()
     if not artists:
         log("no active YT artists found; skipping")
@@ -321,26 +342,19 @@ def refresh_once() -> bool:
     try:
         mids = build_mids(conn)
         prev = read_blob(conn, BLOB_NAME) or {}
-        # Reserve the interval before navigation so a crashed browser also backs off.
-        save_state({**state, "next_attempt_not_before_ts": t0 + BACKOFF_S})
-        challenged = []
-        results = fetch_results(artists, mids, challenged)
-        challenge = {
-            "challenged": bool(challenged),
-            "challenged_artists": challenged,
-            "last_attempt_ts": t0,
-            "last_attempt_utc": utc(t0),
-            "last_challenge_ts": t0 if challenged else state.get("last_challenge_ts"),
-            "consecutive_challenged_refreshes": (
-                state.get("consecutive_challenged_refreshes", 0) + 1 if challenged else 0),
-            "next_attempt_not_before_ts": t0 + BACKOFF_S if challenged else 0,
-        }
-        save_state(challenge)
-        now = time.time()
         yt = dict(prev.get("yt") or {})
+        todo = [a for a in artists if max((yt.get(a) or {}).get("daily_views") or {}, default="") < expected]
+        if slot:
+            state["last_slot"] = slot
+        challenged = []
+        results = {}
+        if todo:
+            save_state({**state, "next_attempt_not_before_ts": t0 + BACKOFF_S})
+            results = fetch_results(todo, mids, challenged)
+        now = time.time()
         ok = []
         errs = {}
-        for a in artists:
+        for a in todo:
             r = results.get(a) or {}
             old = yt.get(a) or {}
             merged = merge_artist(old, r, now)
@@ -351,7 +365,28 @@ def refresh_once() -> bool:
             else:
                 yt[a] = merged
                 ok.append(a)
+        # A valid fetch before the first challenge breaks the previous streak.
+        streak = 0 if ok else state.get("consecutive_challenged_refreshes", 0)
+        if challenged:
+            streak += 1
+        delay = BACKOFF_S * 2 ** min(3, streak - 1) if challenged else 0
+        challenge = {
+            **state,
+            "challenged": bool(challenged),
+            "challenged_artists": challenged,
+            "last_challenge_ts": now if challenged else state.get("last_challenge_ts"),
+            "consecutive_challenged_refreshes": streak,
+            "next_attempt_not_before_ts": now + delay if challenged else 0,
+        }
+        if todo:
+            challenge.update(last_attempt_ts=t0, last_attempt_utc=utc(t0))
+        save_state(challenge)
+        for rec in yt.values():
+            rec["latest_published_date"] = max(rec.get("daily_views") or {}, default=None)
         out = {
+            "expected_published_day": expected,
+            "artists_current": sum(((yt.get(a) or {}).get("latest_published_date") or "") >= expected for a in artists),
+            "pull_slots_ct": os.getenv("YT_PULL_SLOTS_CT", DEFAULT_SLOTS),
             "challenge": challenge,
             "generated_utc": dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(),
             "generated_ts": now,
@@ -381,7 +416,7 @@ def refresh_once() -> bool:
         latest = {a: max(yt[a]["daily_views"]) for a in ok}
         log(f"active={len(artists)} ok={len(ok)} errors={json.dumps(errs)[:400]} latest={json.dumps(latest, sort_keys=True)} "
             f"elapsed={time.time()-t0:.1f}s blob=written")
-        return len(ok) == len(artists)
+        return not errs
     finally:
         conn.close()
 
@@ -389,7 +424,7 @@ def refresh_once() -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
-    ap.add_argument("--interval", type=int, default=1800, help="seconds between refreshes")
+    ap.add_argument("--interval", type=int, default=300, help="seconds between schedule checks")
     args = ap.parse_args()
     import signal
 

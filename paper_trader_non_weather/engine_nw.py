@@ -56,8 +56,6 @@ YT_RETRY_COOLDOWN_S = 4 * 60
 YT_MIDS_REFRESH_S = 12 * 3600
 YT_MIDS_RETRY_S = 15 * 60
 RT_STALE_S = 3 * 3600
-YT_STALE_S = 4 * 3600
-YT_SIGNAL_MAX_AGE_S = 180 * 60
 ET = ZoneInfo("America/New_York")
 CT = ZoneInfo("America/Chicago")
 ENGINE_VERSION = "nw-paper-1.0"
@@ -454,8 +452,6 @@ def fetch_yt_daily(names: List[str], mids: Dict[str, str], pg: Any = None) -> Di
                             break
                     except Exception:
                         pass
-                if "charts.youtube.com/artist/" not in (page.url or ""):
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=18000)
             for _ in range(15):
                 page.wait_for_timeout(1000)
                 if daily or any(st >= 400 for st in statuses):
@@ -586,6 +582,21 @@ def merge_yt_oracle_live(cache: Dict[str, Any], errors: List[str]) -> int:
     return merged
 
 
+def yt_expected_day(now: float) -> dt.date:
+    """Calendar target independent of the feed, so a stalled feed cannot mask itself."""
+    local = dt.datetime.fromtimestamp(now, CT)
+    cutoff = int(os.getenv("YT_PUBLISH_HOUR_CT", "12"))
+    return local.date() - dt.timedelta(days=2 if local.hour < cutoff else 1)
+
+
+def yt_data_usable(views, now):
+    minimum = yt_expected_day(now) - dt.timedelta(days=int(os.getenv("YT_MAX_DATA_LAG_DAYS", "1")))
+    try:
+        return bool(views) and dt.date.fromisoformat(max(views)) >= minimum
+    except (ValueError, TypeError):
+        return False
+
+
 def _yt_browser_allowed() -> bool:
     """On GitHub Actions the charts.youtube.com browse XHR never fires; skip the browser unless overridden."""
     if os.environ.get("NW_YT_BROWSER", "").strip() == "1":
@@ -612,8 +623,9 @@ def refresh_yt(cache: Dict[str, Any], markets: List[Dict[str, Any]], now: float,
     merge_yt_oracle_live(cache, errors)
     if not _yt_browser_allowed():
         # Rely on the merged box-side oracle; do not burn ~60s/cycle on a browser that gets st=[].
+        yt_cache = cache.get("yt") or {}
         stale = [a for a in sorted(artists)
-                 if now - float(((cache.get("yt") or {}).get(a) or {}).get("fetched_ts", 0) or 0) > YT_STALE_S]
+                 if not yt_data_usable((yt_cache.get(a) or {}).get("daily_views"), now)]
         if stale:
             errors.append(f"yt_oracle_live stale_or_missing: {','.join(stale)}")
         return
@@ -667,9 +679,9 @@ def yt_event_oracle(cache: Dict[str, Any], artist: str, w_start: Optional[str], 
     end_date = dt.datetime.fromtimestamp(w_end_ts, dt.timezone.utc).date().isoformat()
     dv = rec["daily_views"]
     in_win = {d: v for d, v in dv.items() if (not w_start or d >= w_start) and d <= end_date}
-    age = now - rec["fetched_ts"]
+    age = now - (rec.get("fetched_ts") or 0)
     return {
-        "ok": bool(in_win) and age <= YT_SIGNAL_MAX_AGE_S,
+        "ok": bool(in_win) and yt_data_usable(dv, now),
         "artist": artist,
         "max_so_far": max(in_win.values()) if in_win else 0,
         "in_window_days_published": len(in_win),

@@ -5,7 +5,7 @@ name: stale-watchdog
 # 2. Fetches v1, v2, and RT/YouTube live snapshots from GitHub Pages.
 # 3. Fires the "Kalshi Paper Event Wake" webhook ONLY if any snapshot is stale > 25 min
 #    (meaning GitHub Actions itself failed to self-heal).
-# 4. Logs YouTube oracle freshness (180 min limit). The Cloudflare Worker is
+# 4. Logs YouTube oracle freshness (published-day lag). The Cloudflare Worker is
 #    the primary YT watcher and handles yt_oracle_stale wakes.
 
 on:
@@ -42,7 +42,8 @@ jobs:
           KALSHI_WAKE_WEBHOOK_SECRET: ${{ secrets.KALSHI_WAKE_WEBHOOK_SECRET }}
           WAKE_URL: https://api2.cursor.sh/automations/webhook/d32f631c-fc18-5764-b08e-6f3a4d5256b7
           STALE_MIN: "25"
-          YT_STALE_MIN: "180"
+          YT_MAX_DATA_LAG_DAYS: "1"
+          YT_PUBLISH_HOUR_CT: "12"
         run: |
           python3 - <<'PY'
           import json, os, sys, time, urllib.request
@@ -118,7 +119,12 @@ jobs:
                   rc = 1
 
           # --- YouTube oracle freshness (box pusher -> Neon -> engine_nw -> snapshot_nw.json) ---
-          YT_STALE = float(os.environ.get("YT_STALE_MIN", "180"))
+          from datetime import date, timedelta
+          from zoneinfo import ZoneInfo
+          local = now.astimezone(ZoneInfo("America/Chicago"))
+          expected = local.date() - timedelta(days=2 if local.hour < int(os.environ["YT_PUBLISH_HOUR_CT"]) else 1)
+          limit = int(os.environ["YT_MAX_DATA_LAG_DAYS"])
+          worst = float("-inf")
           yt_fresh_count, yt_oldest_artist = 0, None
           yt_age, yt_oldest_age, yt_fresh, yt_n, yt_reason = None, None, None, 0, None
           nw_data = None
@@ -135,7 +141,17 @@ jobs:
               if isinstance(yt, dict):
                   yt_n = len(yt)
                   for artist, v in yt.items():
-                      f = v.get("fetched_utc") if isinstance(v, dict) else None
+                      v = v if isinstance(v, dict) else {}
+                      try:
+                          latest = v.get("latest_published_date") or max(v.get("last_days") or {})
+                          lag = (expected - date.fromisoformat(latest)).days
+                      except (ValueError, TypeError):
+                          lag = float("inf")
+                      if lag <= limit:
+                          yt_fresh_count += 1
+                      if lag > worst:
+                          worst, yt_oldest_artist = lag, artist
+                      f = v.get("fetched_utc")
                       if not f:
                           continue
                       try:
@@ -145,16 +161,14 @@ jobs:
               if not parsed:
                   yt_reason = "oracles.yt empty or no fetched_utc"
               else:
-                  yt_fresh_count = sum((now - ts).total_seconds() <= YT_STALE * 60 for ts, _, _ in parsed)
                   newest = max(parsed)
                   oldest = min(parsed)
-                  yt_oldest_artist = oldest[2]
                   yt_fresh = newest[1]
                   yt_age = round((now - newest[0]).total_seconds() / 60.0, 2)
                   yt_oldest_age = round((now - oldest[0]).total_seconds() / 60.0, 2)
           yt_stale_artists = max(16, yt_n) - yt_fresh_count
           yt_stale = yt_stale_artists > 0
-          print(f"yt_oracle: artists={yt_n} freshest_utc={yt_fresh} newest_age_min={yt_age} yt_stale_artists={yt_stale_artists} yt_oldest_artist={yt_oldest_artist} yt_oldest_age_min={yt_oldest_age} limit_min={YT_STALE:g} reason={yt_reason or 'none'}")
+          print(f"yt_oracle: artists={yt_n} freshest_utc={yt_fresh} newest_age_min={yt_age} yt_stale_artists={yt_stale_artists} yt_oldest_artist={yt_oldest_artist} yt_oldest_age_min={yt_oldest_age} expected={expected} limit_days={limit} reason={yt_reason or 'none'}")
           if not yt_stale:
               print("OK: yt oracle fresh")
           elif nw_data is None and stale:
