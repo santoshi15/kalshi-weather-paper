@@ -119,6 +119,7 @@ jobs:
 
           # --- YouTube oracle freshness (box pusher -> Neon -> engine_nw -> snapshot_nw.json) ---
           YT_STALE = float(os.environ.get("YT_STALE_MIN", "180"))
+          yt_fresh_count, yt_oldest_artist = 0, None
           yt_age, yt_oldest_age, yt_fresh, yt_n, yt_reason = None, None, None, 0, None
           nw_data = None
           try:
@@ -133,24 +134,27 @@ jobs:
               parsed = []
               if isinstance(yt, dict):
                   yt_n = len(yt)
-                  for v in yt.values():
+                  for artist, v in yt.items():
                       f = v.get("fetched_utc") if isinstance(v, dict) else None
                       if not f:
                           continue
                       try:
-                          parsed.append((parse_ts(f), str(f)))
+                          parsed.append((parse_ts(f), str(f), artist))
                       except Exception:
                           pass
               if not parsed:
                   yt_reason = "oracles.yt empty or no fetched_utc"
               else:
+                  yt_fresh_count = sum((now - ts).total_seconds() <= YT_STALE * 60 for ts, _, _ in parsed)
                   newest = max(parsed)
                   oldest = min(parsed)
+                  yt_oldest_artist = oldest[2]
                   yt_fresh = newest[1]
                   yt_age = round((now - newest[0]).total_seconds() / 60.0, 2)
                   yt_oldest_age = round((now - oldest[0]).total_seconds() / 60.0, 2)
-          yt_stale = yt_reason is not None or yt_age is None or yt_age > YT_STALE
-          print(f"yt_oracle: artists={yt_n} freshest_utc={yt_fresh} newest_age_min={yt_age} oldest_age_min={yt_oldest_age} limit_min={YT_STALE:g} reason={yt_reason or 'none'}")
+          yt_stale_artists = max(16, yt_n) - yt_fresh_count
+          yt_stale = yt_stale_artists > 0
+          print(f"yt_oracle: artists={yt_n} freshest_utc={yt_fresh} newest_age_min={yt_age} yt_stale_artists={yt_stale_artists} yt_oldest_artist={yt_oldest_artist} yt_oldest_age_min={yt_oldest_age} limit_min={YT_STALE:g} reason={yt_reason or 'none'}")
           if not yt_stale:
               print("OK: yt oracle fresh")
           elif nw_data is None and stale:

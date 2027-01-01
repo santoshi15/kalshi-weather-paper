@@ -57,6 +57,7 @@ YT_MIDS_REFRESH_S = 12 * 3600
 YT_MIDS_RETRY_S = 15 * 60
 RT_STALE_S = 3 * 3600
 YT_STALE_S = 4 * 3600
+YT_SIGNAL_MAX_AGE_S = 180 * 60
 ET = ZoneInfo("America/New_York")
 CT = ZoneInfo("America/Chicago")
 ENGINE_VERSION = "nw-paper-1.0"
@@ -289,7 +290,7 @@ YT_ALIASES = {
 def _launch_yt_browser(p):
     exe = oracle_yt_views.CHROME_PATH if os.path.exists(oracle_yt_views.CHROME_PATH) else None
     has_display = bool(os.environ.get("DISPLAY"))
-    launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
+    launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
     if exe and not has_display:
         launch_args.insert(0, "--headless=new")
     b = p.chromium.launch(
@@ -297,24 +298,7 @@ def _launch_yt_browser(p):
         executable_path=exe,
         args=launch_args,
     )
-    # Match native Chrome version/platform (just strip HeadlessChrome -> Chrome) so reCAPTCHA v3
-    # does not reject a spoofed Windows/Chrome-131 UA against Linux/Chrome-159 Sec-CH-UA headers.
-    native_ua = None
-    try:
-        tmp_ctx = b.new_context(locale="en-US", viewport={"width": 1280, "height": 800})
-        tmp_pg = tmp_ctx.new_page()
-        native_ua = tmp_pg.evaluate("() => navigator.userAgent").replace("HeadlessChrome/", "Chrome/")
-        tmp_ctx.close()
-    except Exception:
-        native_ua = None
-    ctx_kwargs = {"locale": "en-US", "viewport": {"width": 1280, "height": 800}}
-    if native_ua:
-        ctx_kwargs["user_agent"] = native_ua
-    ctx = b.new_context(**ctx_kwargs)
-    try:
-        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-    except Exception:
-        pass
+    ctx = b.new_context(locale="en-US", viewport={"width": 1280, "height": 800})
     # Pre-seed YouTube consent cookie so datacenter IPs do not stall on consent.youtube.com
     try:
         ctx.add_cookies([
@@ -685,7 +669,7 @@ def yt_event_oracle(cache: Dict[str, Any], artist: str, w_start: Optional[str], 
     in_win = {d: v for d, v in dv.items() if (not w_start or d >= w_start) and d <= end_date}
     age = now - rec["fetched_ts"]
     return {
-        "ok": bool(in_win) and age <= YT_STALE_S,
+        "ok": bool(in_win) and age <= YT_SIGNAL_MAX_AGE_S,
         "artist": artist,
         "max_so_far": max(in_win.values()) if in_win else 0,
         "in_window_days_published": len(in_win),
