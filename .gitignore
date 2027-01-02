@@ -28,3 +28,4 @@ pages-mirror/manifest.json
 pages-mirror/sw.js
 pages-mirror/*.png
 pages-mirror/.nojekyll
+paper_trader_shadow/live_snapshot_shadow.json*

@@ -4,11 +4,12 @@ Rolling 24/7 GitHub Actions session orchestrator for Kalshi Paper trading stack.
 
 1. Pulls latest SQLite DBs + caches from Neon Postgres via runner/state_sync.py.
 2. Initializes pages-mirror/ from origin/gh-pages so publish.py keeps the web-pwa UI intact.
-3. Runs all 4 paper-trading daemons as supervised child processes:
+3. Runs all 5 paper-trading daemons as supervised child processes:
      - collector/l2_recorder.py
      - paper_trader/engine.py          (Weather v1.0 control)
      - paper_trader_v2/engine_v2.py    (Weather v2.0 live)
      - paper_trader_non_weather/engine_nw.py (RT + YouTube live)
+     - paper_trader_shadow/shadow_tech.py (public observations only)
 4. Every 3 minutes (first run at ~90s):
      - paper_trader/neon_sync.py --once
      - runner/state_sync.py push
@@ -67,6 +68,13 @@ DAEMONS = [
         "cwd": "paper_trader_non_weather",
         "log": "paper_trader_non_weather/engine_nw.nohup.out",
         "heartbeats": ["paper_trader_non_weather/live_snapshot_nw.json"],
+    },
+    {
+        "name": "shadow_tech",
+        "script": "paper_trader_shadow/shadow_tech.py",
+        "cwd": ".",
+        "log": "paper_trader_shadow/shadow.log",
+        "heartbeats": ["paper_trader_shadow/live_snapshot_shadow.json"],
     },
 ]
 
@@ -304,7 +312,7 @@ def main() -> int:
     if not init_pages_mirror():
         log("WARN: init_pages_mirror failed; publish.py may fail until gh-pages is reachable")
 
-    # 3. Start all 4 child daemons
+    # 3. Start all child daemons
     entries = {}
     for spec in DAEMONS:
         entries[spec["name"]] = start_daemon(spec)

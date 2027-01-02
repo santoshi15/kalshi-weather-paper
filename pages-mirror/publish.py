@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "paper_trader", "live_snapshot_export.json")
+SRC_SHADOW = os.path.join(HERE, "..", "paper_trader_shadow", "live_snapshot_shadow.json")
 SRC_NW = os.path.join(HERE, "..", "paper_trader_non_weather", "live_snapshot_nw.json")
 DIST = os.path.join(HERE, "..", "web-pwa", "dist")
 # KW-18: durable fallback build (no "dist" name, so box replacements never wipe it)
@@ -114,6 +115,32 @@ def sync_nw():
     return True, snap.get("generated_utc")
 
 
+def sync_shadow():
+    """A bad or absent optional sample must never interrupt the main mirror."""
+    dst = os.path.join(HERE, "snapshot_shadow.json")
+    try:
+        with open(SRC_SHADOW) as f:
+            snap = json.load(f)
+        for key in ("generated_at", "shadow_started_utc", "last_discovery_utc"):
+            datetime.fromisoformat(snap[key])
+        for key in ("signals_logged", "would_have_filled", "touch_proxy", "evaluations",
+                    "wins", "losses", "net_100", "net_100usd", "fill_rate", "open_markets", "tracked"):
+            if type(snap[key]) not in (int, float):
+                raise ValueError(key)
+        if not isinstance(snap["recent_signals"], list) or not isinstance(snap["next_cutoffs"], list):
+            raise ValueError("invalid shadow lists")
+        for item in snap["next_cutoffs"]:
+            datetime.fromisoformat(item["cutoff_utc"])
+        with open(dst + ".tmp", "w") as f:
+            json.dump(snap, f, allow_nan=False, separators=(",", ":"))
+        os.replace(dst + ".tmp", dst)
+        return True, snap["generated_at"]
+    except FileNotFoundError:
+        return os.path.exists(dst), "missing"
+    except Exception as exc:
+        return os.path.exists(dst), "invalid: " + str(exc)[:120]
+
+
 def once(state):
     ui_src = sync_dist()
     state["ui_source"] = os.path.basename(ui_src) if ui_src else "pages-mirror (no build found)"
@@ -121,6 +148,8 @@ def once(state):
     state["v2"] = {"ok": v2_ok, "generated_at": v2_info}
     nw_ok, nw_info = sync_nw()
     state["nw"] = {"ok": nw_ok, "info": nw_info}
+    shadow_ok, shadow_info = sync_shadow()
+    state["shadow"] = {"ok": shadow_ok, "info": shadow_info}
     with open(SRC, "rb") as f:
         raw = f.read()
     snap = json.loads(raw)

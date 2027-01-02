@@ -42,6 +42,7 @@ BLOBS = [
     ("close_time_cache.json", "data/close_time_cache.json", "file"),
     ("event_emitter_state.json", "ops/event_state.json", "file"),
     ("oracle_cache_nw.json", "paper_trader_non_weather/oracle_cache_nw.json", "file"),
+    ("paper_trading_shadow.sqlite", "paper_trader_shadow/paper_trading_shadow.sqlite", "sqlite"),
 ]
 
 CREATE_TABLE_SQL = """
@@ -138,6 +139,16 @@ def gzip_deterministic(raw: bytes, level: int = 6) -> bytes:
     return buf.getvalue()
 
 
+@contextlib.contextmanager
+def isolate_shadow(name):
+    try:
+        yield
+    except Exception as exc:
+        if name != "paper_trading_shadow.sqlite":
+            raise
+        log(f"Optional shadow state skipped ({type(exc).__name__})")
+
+
 def cmd_push(force: bool = False, only: str | None = None) -> int:
     conn = connect_pg()
     try:
@@ -150,39 +161,40 @@ def cmd_push(force: bool = False, only: str | None = None) -> int:
         for name, rel_path, kind in BLOBS:
             if only is not None and name != only:
                 continue
-            full_path = os.path.join(ROOT, rel_path)
-            if not os.path.isfile(full_path):
-                log(f"push skip (missing): {name} ({rel_path})")
-                continue
-            if kind == "sqlite":
-                raw = snapshot_sqlite_bytes(full_path)
-            else:
-                with open(full_path, "rb") as f:
-                    raw = f.read()
-            sha = hashlib.sha256(raw).hexdigest()
-            if not force and existing.get(name) == sha:
-                skipped += 1
-                log(f"push unchanged: {name} (sha={sha[:12]})")
-                continue
-            gz = gzip_deterministic(raw, level=6)
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO paper_state_blobs (name, sha256, size_bytes, updated_at, payload)
-                    VALUES (%s, %s, %s, NOW(), %s)
-                    ON CONFLICT (name) DO UPDATE SET
-                        sha256 = EXCLUDED.sha256,
-                        size_bytes = EXCLUDED.size_bytes,
-                        updated_at = NOW(),
-                        payload = EXCLUDED.payload
-                    """,
-                    (name, sha, len(gz), psycopg2.Binary(gz)),
+            with isolate_shadow(name):
+                full_path = os.path.join(ROOT, rel_path)
+                if not os.path.isfile(full_path):
+                    log(f"push skip (missing): {name} ({rel_path})")
+                    continue
+                if kind == "sqlite":
+                    raw = snapshot_sqlite_bytes(full_path)
+                else:
+                    with open(full_path, "rb") as f:
+                        raw = f.read()
+                sha = hashlib.sha256(raw).hexdigest()
+                if not force and existing.get(name) == sha:
+                    skipped += 1
+                    log(f"push unchanged: {name} (sha={sha[:12]})")
+                    continue
+                gz = gzip_deterministic(raw, level=6)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO paper_state_blobs (name, sha256, size_bytes, updated_at, payload)
+                        VALUES (%s, %s, %s, NOW(), %s)
+                        ON CONFLICT (name) DO UPDATE SET
+                            sha256 = EXCLUDED.sha256,
+                            size_bytes = EXCLUDED.size_bytes,
+                            updated_at = NOW(),
+                            payload = EXCLUDED.payload
+                        """,
+                        (name, sha, len(gz), psycopg2.Binary(gz)),
+                    )
+                uploaded += 1
+                log(
+                    f"push OK: {name} raw={len(raw)/1024/1024:.2f}MB -> gz={len(gz)/1024:.1f}KB "
+                    f"(sha={sha[:12]})"
                 )
-            uploaded += 1
-            log(
-                f"push OK: {name} raw={len(raw)/1024/1024:.2f}MB -> gz={len(gz)/1024:.1f}KB "
-                f"(sha={sha[:12]})"
-            )
         log(f"push done: uploaded={uploaded} skipped={skipped}")
         return 0
     finally:
@@ -200,39 +212,40 @@ def cmd_pull() -> int:
         for name, sha, size_bytes, updated_at, payload in rows:
             if name not in blob_map:
                 continue
-            rel_path, kind = blob_map[name]
-            dst_path = os.path.join(ROOT, rel_path)
-            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            raw = gzip.decompress(bytes(payload))
-            actual_sha = hashlib.sha256(raw).hexdigest()
-            if actual_sha != sha:
-                raise RuntimeError(f"sha256 mismatch for {name}: expected {sha[:12]}, got {actual_sha[:12]}")
-            fd, tmp_path = tempfile.mkstemp(prefix=".pull_", dir=os.path.dirname(dst_path))
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
-                    f.flush()
-                    os.fsync(f.fileno())
-                if kind == "sqlite":
-                    chk = sqlite3.connect(tmp_path)
-                    res = chk.execute("PRAGMA quick_check").fetchone()[0]
-                    chk.close()
-                    if res != "ok":
-                        raise RuntimeError(f"sqlite quick_check failed for {name}: {res}")
-                    for suffix in ("-wal", "-shm"):
-                        with contextlib.suppress(FileNotFoundError):
-                            os.unlink(dst_path + suffix)
-                os.chmod(tmp_path, 0o644)
-                os.replace(tmp_path, dst_path)
-            except Exception:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(tmp_path)
-                raise
-            restored += 1
-            log(
-                f"pull OK: {name} -> {rel_path} raw={len(raw)/1024/1024:.2f}MB "
-                f"(gz={size_bytes/1024:.1f}KB, updated={updated_at.isoformat()})"
-            )
+            with isolate_shadow(name):
+                rel_path, kind = blob_map[name]
+                dst_path = os.path.join(ROOT, rel_path)
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                raw = gzip.decompress(bytes(payload))
+                actual_sha = hashlib.sha256(raw).hexdigest()
+                if actual_sha != sha:
+                    raise RuntimeError(f"sha256 mismatch for {name}: expected {sha[:12]}, got {actual_sha[:12]}")
+                fd, tmp_path = tempfile.mkstemp(prefix=".pull_", dir=os.path.dirname(dst_path))
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(raw)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    if kind == "sqlite":
+                        chk = sqlite3.connect(tmp_path)
+                        res = chk.execute("PRAGMA quick_check").fetchone()[0]
+                        chk.close()
+                        if res != "ok":
+                            raise RuntimeError(f"sqlite quick_check failed for {name}: {res}")
+                        for suffix in ("-wal", "-shm"):
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(dst_path + suffix)
+                    os.chmod(tmp_path, 0o644)
+                    os.replace(tmp_path, dst_path)
+                except Exception:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(tmp_path)
+                    raise
+                restored += 1
+                log(
+                    f"pull OK: {name} -> {rel_path} raw={len(raw)/1024/1024:.2f}MB "
+                    f"(gz={size_bytes/1024:.1f}KB, updated={updated_at.isoformat()})"
+                )
         log(f"pull done: restored={restored} blobs")
         return 0
     finally:

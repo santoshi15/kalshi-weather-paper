@@ -46,7 +46,7 @@ jobs:
 
       - name: Pre-run fail-closed ticker & Weather v2.1 test gate
         run: |
-          python3 -m unittest tests/test_ticker_parsing.py -v
+          python3 -m unittest tests/test_ticker_parsing.py tests/test_shadow_tech.py -v
 
       - name: Check system Chrome (fallback to Playwright Chromium only if missing)
         run: |

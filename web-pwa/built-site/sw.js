@@ -1,5 +1,5 @@
 // Minimal service worker: network-first for the app shell, never caches /api.
-const CACHE = "kw-paper-v6";
+const CACHE = "kw-paper-v7";
 const SHELL = ["./", "./manifest.json", "./icon-192.png", "./icon-512.png"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
