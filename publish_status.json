@@ -1,0 +1,1 @@
+{"pid": 2801, "ok": true, "last_success_utc": "2027-01-02T15:33:21.376442+00:00", "generated_at": "2027-01-02T15:33:17.265092+00:00", "pushes": 1, "consecutive_failures": 0, "snapshot_nw": {"ok": true, "info": "2027-01-02T15:31:16.884156+00:00"}, "snapshot_v2": {"ok": true, "generated_at": "2027-01-02T15:32:24.928102+00:00"}, "ui_source": "built-site"}
