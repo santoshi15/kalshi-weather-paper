@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import math
+import random
 import re
 import sqlite3
 import time
@@ -94,21 +95,44 @@ class Public:
         self.session = requests.Session()
         self.session.trust_env = False
         self.fees = {}
+        self.last_open = {}
+        self.carried = set()
+        self.min_gap = 0.30
+        self.requests = self.http_429 = 0
 
     def get(self, path, **params):
-        for attempt in range(5):
-            time.sleep(0.18)
-            r = self.session.get(
-                "https://api.elections.kalshi.com/trade-api/v2/" + path,
-                params=params,
-                timeout=12,
-                allow_redirects=False,
-            )
-            if r.status_code != 429:
-                break
-            time.sleep(max(2**attempt, float(r.headers.get("Retry-After", 0))))
-        r.raise_for_status()
-        return r.json()
+        for attempt in range(7):
+            time.sleep(self.min_gap)
+            self.requests += 1
+            retry_after = 0
+            try:
+                r = self.session.get(
+                    "https://api.elections.kalshi.com/trade-api/v2/" + path,
+                    params=params,
+                    timeout=12,
+                    allow_redirects=False,
+                )
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
+                if attempt == 6:
+                    raise
+            else:
+                if r.status_code == 429:
+                    self.http_429 += 1
+                    self.min_gap = min(0.75, self.min_gap + 0.08)
+                elif not 500 <= r.status_code < 600:
+                    r.raise_for_status()
+                    self.min_gap = max(0.30, self.min_gap - 0.02)
+                    return r.json()
+                if attempt == 6:
+                    r.raise_for_status()
+                try:
+                    delay = float(r.headers.get("Retry-After", 0))
+                    if math.isfinite(delay):
+                        retry_after = delay
+                except (TypeError, ValueError):
+                    pass
+            backoff = min(30, 2**attempt + random.uniform(0.25, 1.25))
+            time.sleep(max(backoff, retry_after))
 
     def pages(self, path, key, **params):
         while True:
@@ -118,27 +142,43 @@ class Public:
                 return
             params["cursor"] = data["cursor"]
 
+    def discover_series(self, s):
+        if s not in self.fees:
+            info = self.get("series/" + s)["series"]
+            if info["ticker"] != s:
+                raise ValueError("series mismatch")
+            self.fees[s] = {
+                "fee_type": info["fee_type"],
+                "fee_multiplier": float(info["fee_multiplier"]),
+            }
+        rows = {}
+        for page in self.pages("markets", "markets", series_ticker=s, status="open"):
+            for m in page:
+                if not valid(s, m.get("ticker")):
+                    logger.warning("Skipped invalid %s ticker %r", s, m.get("ticker"))
+                    continue
+                rows[m["ticker"]] = dict(m, series=s, **self.fees[s])
+        return rows
+
     def discover(self):
-        for s in SERIES:
-            try:
-                if s not in self.fees:
-                    info = self.get("series/" + s)["series"]
-                    if info["ticker"] != s:
-                        raise ValueError("series mismatch")
-                    self.fees[s] = {
-                        "fee_type": info["fee_type"],
-                        "fee_multiplier": float(info["fee_multiplier"]),
-                    }
-                rows = {}
-                for page in self.pages("markets", "markets", series_ticker=s, status="open"):
-                    for m in page:
-                        if not valid(s, m.get("ticker")):
-                            logger.warning("Skipped invalid %s ticker %r", s, m.get("ticker"))
-                            continue
-                        rows[m["ticker"]] = dict(m, series=s, **self.fees[s])
+        self.carried.clear()
+        remaining = SERIES
+        for _ in range(2):
+            failed = []
+            for s in remaining:
+                try:
+                    rows = self.discover_series(s)
+                except Exception:
+                    logger.exception("Discovery failed for %s", s)
+                    failed.append(s)
+                    continue
+                self.last_open[s] = rows
                 yield s, rows
-            except Exception:
-                logger.exception("Discovery failed for %s", s)
+            remaining = failed
+        for s in remaining:
+            if s in self.last_open:
+                self.carried.add(s)
+                yield s, self.last_open[s]
 
     def trade_pages(self, ticker, **params):
         for page in self.pages("markets/trades", "trades", ticker=ticker, **params):
@@ -422,9 +462,8 @@ def snapshot(db, started, discovered, rows):
 
 def cycle(db, api):
     started = ts(db.execute("SELECT * FROM meta").fetchone()[0])
+    api.requests = api.http_429 = 0
     found = dict(api.discover())
-    if not found:
-        raise RuntimeError("No successful discovery responses")
     discovered = time.time()
     rows = {k: m for group in found.values() for k, m in group.items()}
     pending = {
@@ -435,14 +474,16 @@ def cycle(db, api):
         try:
             old = pending.get(ticker, {})
             m = rows.get(ticker)
-            if m is None:
-                series = old["series"]
-                if series not in found or not valid(series, ticker):
+            # Cached lists provide coverage, but settlement needs current status.
+            if m is None or m["series"] in api.carried:
+                series = old["series"] if m is None else m["series"]
+                if not valid(series, ticker):
                     continue
                 m = api.get("markets/" + ticker)["market"]
                 if m["ticker"] != ticker:
                     raise ValueError("foreign market")
-                m.update(series=series, **api.fees[series])
+                fees = api.fees.get(series, old)
+                m.update(series=series, fee_type=fees["fee_type"], fee_multiplier=fees["fee_multiplier"])
             history = old.copy() or {
                 "series": m["series"],
                 "first_close": m["close_time"],
@@ -483,7 +524,14 @@ def cycle(db, api):
         except Exception:
             logger.exception("Shadow update failed for %s", ticker)
     snap = snapshot(db, started, discovered, rows)
-    snap["missing_series"] = sorted(set(SERIES) - found.keys())
+    missing = set(SERIES) - found.keys()
+    snap["missing_series"] = sorted(missing)
+    snap["discovery_failed_series"] = [
+        {"series": s, "carried": s in api.carried} for s in sorted(missing | api.carried)
+    ]
+    snap["carry_forward"] = len(api.carried)
+    snap["http_429"] = api.http_429
+    snap["requests"] = api.requests
     return snap
 
 

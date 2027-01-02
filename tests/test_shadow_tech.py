@@ -40,6 +40,7 @@ class ShadowTests(unittest.TestCase):
         self.db = sh.connect(":memory:")
         self.addCleanup(self.db.close)
         self.api = Mock()
+        self.api.carried = set()
         self.api.fees = {"KXLLM1": {"fee_type": "quadratic", "fee_multiplier": 1}}
         self.m = {
             "series": "KXLLM1",
@@ -59,6 +60,72 @@ class ShadowTests(unittest.TestCase):
                 "no_dollars": [["0.18", "1"]],
             }
         }
+
+    @patch.object(sh.time, "sleep")
+    def test_retry_then_success(self, sleep):
+        api = sh.Public()
+        self.addCleanup(api.session.close)
+        ok = Mock(status_code=200)
+        ok.json.return_value = {"markets": []}
+        api.session.get = Mock(side_effect=[
+            Mock(status_code=429, headers={"Retry-After": "9"}),
+            Mock(status_code=429, headers={"Retry-After": "later"}),
+            sh.requests.Timeout(), sh.requests.ConnectionError(),
+            Mock(status_code=503, headers={}), Mock(status_code=502, headers={}), ok,
+        ])
+        self.assertEqual(api.get("markets"), {"markets": []})
+        self.assertEqual((api.requests, api.http_429), (7, 2))
+        sleep.assert_any_call(9)
+        self.assertGreater(api.min_gap, 0.30)
+
+    @patch.object(sh, "SERIES", ["KXLLM1"])
+    def test_second_pass_and_carry_forward(self):
+        api = sh.Public()
+        self.addCleanup(api.session.close)
+        api.fees = self.api.fees
+        api.get = Mock(side_effect=[
+            sh.requests.Timeout(), {"markets": [self.m]},
+            sh.requests.Timeout(), sh.requests.Timeout(),
+            {"market": dict(self.m, status="finalized")}, {"markets": []},
+        ])
+        with self.assertLogs(sh.logger):
+            first = sh.cycle(self.db, api)
+            second = sh.cycle(self.db, api)
+        self.assertEqual(first["discovery_failed_series"], [])
+        self.assertEqual(second["discovery_failed_series"], [{"series": "KXLLM1", "carried": True}])
+        self.assertEqual((second["open_markets"], second["carry_forward"]), (1, 1))
+        self.assertEqual(second["missing_series"], [])
+        self.assertEqual(self.db.execute("SELECT done FROM markets").fetchone()[0], 1)
+        self.assertEqual(sh.cycle(self.db, api)["carry_forward"], 0)
+
+    @patch.object(sh, "SERIES", ["KXLLM1"])
+    def test_pending_without_discovery_or_cached_fees(self):
+        self.clock.return_value = 1002
+        sh.cycle(self.db, self.api)
+        self.api.discover.return_value = []
+        self.api.fees.clear()
+        self.api.get.return_value = {"market": dict(self.m, status="finalized", result="yes")}
+        self.api.trade_pages.return_value = [[trade(1003, qty=120)]]
+        self.clock.return_value = 1002 + sh.DAY
+        snap = sh.cycle(self.db, self.api)
+        self.api.get.assert_any_call("markets/" + TICKER)
+        self.assertEqual(snap["wins"], 1)
+        self.assertEqual(snap["missing_series"], ["KXLLM1"])
+        self.assertEqual(snap["discovery_failed_series"], [{"series": "KXLLM1", "carried": False}])
+
+    @patch.object(sh, "SERIES", ["KXLLM1"])
+    @patch.object(sh.time, "sleep")
+    def test_snapshot_cycle_counts(self, sleep):
+        api = sh.Public()
+        self.addCleanup(api.session.close)
+        api.fees = self.api.fees
+        ok = Mock(status_code=200)
+        ok.json.return_value = {"markets": []}
+        api.session.get = Mock(side_effect=[Mock(status_code=429, headers={}), ok, ok])
+        for expected in [(2, 1), (1, 0)]:
+            snap = sh.cycle(self.db, api)
+            self.assertEqual((snap["requests"], snap["http_429"]), expected)
+            self.assertEqual((snap["carry_forward"], snap["discovery_failed_series"]), (0, []))
 
     def test_band_and_side(self):
         for p, ok in [(0.70, True), (0.95, True), (0.6999, False), (0.9501, False), (0.50, False)]:
